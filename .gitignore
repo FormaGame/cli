@@ -1,0 +1,7 @@
+/target
+dist/
+signing.key
+.DS_Store
+.forma/
+__pycache__/
+.env
