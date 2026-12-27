@@ -2,6 +2,8 @@
 
 `forma` is the command-line tool for creating, managing and publishing Forma packages. Use it to build resources, group packages into bundles and manage an experience’s dependencies.
 
+[Your First Forma Resource](docs/development.md) covers the development CLI, Lua SDK, command templates and local testing. These commands are available in the working source and await a new release.
+
 ## Build a resource
 
 Start in an empty working directory. This creates a resource named `example.inventory`.

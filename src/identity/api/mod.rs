@@ -1,5 +1,6 @@
 //! Local-only Forma API prototype. No public registry fallback or shared cache.
 mod install;
+pub(crate) use install::validate_private_pin;
 mod marketplace;
 use marketplace::Marketplace;
 

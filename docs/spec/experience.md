@@ -21,3 +21,5 @@ An optional top-level `registry = "https://packages.example.org/"` selects the d
 Without a registry, the packages/ catalog consists of immediate project directories containing package.toml and immediate .forma files. The manifest determines identity and version. Keep this directory dedicated to valid packages since catalog discovery validates all candidates. Multiple versions can reside in separate subdirectories. A configured path excludes other candidates for that ID.
 
 Optional [registries] maps unique local aliases to static registry roots. Optional [bindings] maps package IDs or namespace segments to aliases. Optional [unlisted] maps each package ID to an inline table containing url and sha256. See [source selection](../registry.md) for precedence and trust rules.
+
+The experience manifest limit is 2 MiB (2,097,152 bytes). Explicit source paths must be nonempty local paths without surrounding whitespace, URL schemes or network shares. Bindings and unlisted digests must remain consistent with locked sources, including during offline operations. Absolute URLs require a nonempty authority.

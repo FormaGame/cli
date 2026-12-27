@@ -391,3 +391,14 @@ fn blank_id_request_uses_official_metadata_only_when_no_local_source_exists() {
     assert!(!local.status.success());
     assert!(!String::from_utf8_lossy(&local.stderr).contains("offline metadata"));
 }
+
+#[test]
+fn explicit_build_selects_only_the_matching_local_artifact() {
+    let a = App::new();
+    a.pkg("team.lib", "1.0.0+a", "");
+    a.pkg("team.lib", "1.0.0+b", "");
+    a.ok(&["add", "team.lib@1.0.0+b"]);
+    a.ok(&["install", "--frozen"]);
+    assert!(a.read("forma.lock").contains("1.0.0+b"));
+    assert!(a.fail(&["add", "team.lib@^1"]).contains("ambiguous"));
+}

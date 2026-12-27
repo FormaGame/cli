@@ -41,7 +41,32 @@ pub struct Pin {
 pub struct Lock {
     pub schema: u32,
     pub roots: Requirements,
+    #[serde(deserialize_with = "read_pins")]
     pub package: Vec<Pin>,
+}
+
+// Derived struct deserializers also accept positional arrays. Lock pins
+// require named fields, including when written inline.
+fn read_pins<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Pin>, D::Error> {
+    let values = Vec::<toml::Table>::deserialize(d)?;
+    if values.len() > 256 {
+        return Err(serde::de::Error::custom("too many packages"));
+    }
+    values
+        .into_iter()
+        .map(|value| value.try_into().map_err(serde::de::Error::custom))
+        .collect()
+}
+
+fn exact_build(req: &str) -> Option<&str> {
+    req.trim()
+        .strip_prefix('=')
+        .map(str::trim)
+        .filter(|s| s.contains('+') && Version::parse(s).is_ok())
+}
+pub(crate) fn satisfies(req: &str, version: &str) -> Result<bool> {
+    Ok(VersionReq::parse(req)?.matches(&Version::parse(version)?)
+        && exact_build(req).is_none_or(|v| v == version))
 }
 
 impl Lock {
@@ -90,7 +115,7 @@ impl Lock {
         for (id, req) in &self.roots {
             traverse(id, &pins, &mut BTreeSet::new(), &mut finished)?;
             ensure!(
-                VersionReq::parse(req)?.matches(&Version::parse(&pins[id.as_str()].version)?),
+                satisfies(req, &pins[id.as_str()].version)?,
                 "inconsistent root requirement"
             );
         }
@@ -158,8 +183,7 @@ fn search<'a>(
             constraints.entry(id).or_default().push((
                 parent,
                 VersionReq::parse(req)?,
-                req.strip_prefix('=')
-                    .filter(|v| v.contains('+') && Version::parse(v).is_ok()),
+                exact_build(req),
             ));
         }
     }
@@ -183,6 +207,17 @@ fn search<'a>(
                 .filter(|c| matches(c))
                 .collect()
         };
+        // A build-qualified exact constraint can disambiguate equal-precedence candidates.
+        let mut versions = BTreeSet::new();
+        for c in &options {
+            let mut version = c.version.clone();
+            version.build = semver::BuildMetadata::EMPTY;
+            ensure!(
+                versions.insert(version),
+                "ambiguous local sources for {id}@{}",
+                c.pin.version
+            );
+        }
         if options.is_empty() {
             let why = reqs
                 .iter()
@@ -215,7 +250,7 @@ fn search<'a>(
     Err(last.unwrap())
 }
 
-fn order(id: &str, choices: &mut [Candidate], preferred: &[Pin]) -> Result<()> {
+fn order(id: &str, choices: &mut [Candidate], preferred: &[Pin]) {
     let previous = preferred.iter().find(|p| p.id == id);
     choices.sort_by_cached_key(|c| {
         (
@@ -223,17 +258,6 @@ fn order(id: &str, choices: &mut [Candidate], preferred: &[Pin]) -> Result<()> {
             std::cmp::Reverse(c.version.clone()),
         )
     });
-    let mut versions = BTreeSet::new();
-    for c in choices {
-        let mut version = c.version.clone();
-        version.build = semver::BuildMetadata::EMPTY;
-        ensure!(
-            versions.insert(version),
-            "ambiguous local sources for {id}@{}",
-            c.pin.version
-        );
-    }
-    Ok(())
 }
 pub fn resolve(
     roots: Requirements,
@@ -242,7 +266,7 @@ pub fn resolve(
     mut fetch: impl FnMut(&str) -> Result<Vec<Candidate>>,
 ) -> Result<Lock> {
     for (id, choices) in catalog.iter_mut() {
-        order(id, choices, preferred)?;
+        order(id, choices, preferred);
     }
     let mut budget = 100_000;
     let selected = loop {
@@ -251,7 +275,7 @@ pub fn resolve(
             Err(e) => match e.downcast::<Need>() {
                 Ok(Need(id)) => {
                     let mut choices = fetch(&id)?;
-                    order(&id, &mut choices, preferred)?;
+                    order(&id, &mut choices, preferred);
                     catalog.insert(id, choices);
                 }
                 Err(e) => return Err(e),

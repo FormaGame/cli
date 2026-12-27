@@ -33,7 +33,7 @@ impl Lab {
         if !dir.path().join("approved.json").exists() {
             api::sign(dir.path());
         }
-        let mut child = Command::new("python3")
+        let mut child = Command::new(if cfg!(windows) { "python" } else { "python3" })
             .args(["-I", "tests/support/mock_api.py"])
             .arg(dir.path())
             .arg("--store")
@@ -156,6 +156,8 @@ fn private_graph_is_role_bound_and_never_uses_public_cache() {
         "bob",
         &["install", "studio.game", "player", "--role", "client"],
     );
+    let experience = fs::read_to_string(root.join("player/experience.toml")).unwrap();
+    assert!(experience.contains("studio.game") && !experience.contains("forma_mock_"));
     let lock = fs::read_to_string(root.join("player/forma.lock")).unwrap();
     assert!(
         lock.contains("studio.base")
@@ -479,4 +481,31 @@ fn exact_private_requests_do_not_float() {
             "client",
         ],
     );
+}
+
+#[test]
+fn offline_check_validates_private_artifact_origins() {
+    let lab = Lab::new();
+    lab.ok(
+        "bob",
+        &["install", "studio.game", "player", "--role", "client"],
+    );
+    let root = lab.dir.path().join("player");
+    let check = || {
+        Command::new(env!("CARGO_BIN_EXE_forma"))
+            .current_dir(&root)
+            .args(["check", "--offline", "--json"])
+            .output()
+            .unwrap()
+    };
+    let out = check();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let path = root.join("forma.lock");
+    let text = fs::read_to_string(&path).unwrap();
+    fs::write(path, text.replace("/artifacts/", "/unrelated/")).unwrap();
+    assert!(!check().status.success());
 }

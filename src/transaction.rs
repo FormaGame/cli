@@ -44,7 +44,11 @@ pub fn begin() -> Result<File> {
             fs::symlink_metadata(ACTIVE)?.is_dir(),
             "invalid pending transaction"
         );
-        rollback(Path::new(ACTIVE)).context("could not recover prior installation")?;
+        if fs::read_dir(ACTIVE)?.next().is_none() {
+            fs::remove_dir(ACTIVE)?;
+        } else {
+            rollback(Path::new(ACTIVE)).context("could not recover prior installation. Preserve .forma/active and inspect its targets and backups before retrying")?;
+        }
         eprintln!("Recovered interrupted installation");
     }
     Ok(guard)
@@ -55,12 +59,17 @@ pub struct Stage {
     targets: Vec<String>,
 }
 
-fn verify_installed(pin: &Pin, path: &Path) -> Result<()> {
+pub(crate) fn verify_installed(pin: &Pin, path: &Path) -> Result<Project> {
     ensure!(path.symlink_metadata()?.is_dir(), "unsafe resource path");
-    let project = Project::load(path)?;
+    let project = Project::load(path).with_context(|| {
+        format!(
+            "missing or invalid installed files for {}. Run forma repair --dry-run",
+            pin.id
+        )
+    })?;
     ensure!(
         project.checksum()? == pin.checksum,
-        "modified installed resource {}",
+        "modified installed resource {}. Run forma repair --dry-run",
         pin.id
     );
     // Project loading filters unselected files. Never discard such user additions.
@@ -83,12 +92,14 @@ fn verify_installed(pin: &Pin, path: &Path) -> Result<()> {
         "extra files in {}",
         pin.id
     );
-    Ok(())
+    Ok(project)
 }
 
 impl Stage {
     pub fn new() -> Result<Self> {
-        let temp = tempfile::tempdir_in(".forma")?;
+        let temp = tempfile::Builder::new()
+            .prefix("installation-")
+            .tempdir_in(".forma")?;
         for sub in ["new", "old", "absent"] {
             fs::create_dir_all(temp.path().join(sub).join("resources"))?;
         }
@@ -115,7 +126,7 @@ impl Stage {
         directory(Path::new("resources"))?;
         let name = format!("resources/{}", pin.id);
         if Path::new(&name).try_exists()? {
-            let old = previous.context(format!("refusing to overwrite unmanaged {name}"))?;
+            let old = previous.context(format!("refusing to overwrite unmanaged {name}. Restore the original forma.lock or move this directory to a safe backup first"))?;
             verify_installed(old, Path::new(&name))?;
             if old.checksum == pin.checksum {
                 return Ok(());
@@ -125,7 +136,22 @@ impl Stage {
         self.targets.push(name);
         Ok(())
     }
+    pub fn repair(&mut self, pin: &Pin, project: &Project) -> Result<()> {
+        directory(Path::new("resources"))?;
+        let name = format!("resources/{}", pin.id);
+        let path = Path::new(&name);
+        ensure!(
+            !path.is_symlink() && (!path.try_exists()? || path.is_dir()),
+            "unsafe repair destination"
+        );
+        project.stage(&self.temp.path().join("new").join(&name))?;
+        self.targets.push(name);
+        Ok(())
+    }
     pub fn commit(self) -> Result<()> {
+        self.finish(false)
+    }
+    pub fn finish(self, retain: bool) -> Result<()> {
         if self.targets.is_empty() {
             return Ok(());
         }
@@ -136,13 +162,17 @@ impl Stage {
             for name in self.targets {
                 swap(active, Path::new(&name))?;
             }
-            // Moving out of active is the commit point. TempDir cleans up backups.
+            // Moving out of active is the commit point.
             fs::rename(active, self.temp.path())?;
             Ok(())
         })();
         if let Err(err) = result {
             rollback(active).context("rollback pending, retry forma install")?;
             return Err(err);
+        }
+        if retain {
+            let backup = self.temp.keep().join("old");
+            println!("Repair backup retained at {}", backup.display());
         }
         Ok(())
     }
@@ -172,6 +202,7 @@ fn rollback(active: &Path) -> Result<()> {
         "invalid transaction journal"
     );
     let targets = fs::read_to_string(journal)?;
+    ensure!(!targets.trim().is_empty(), "empty transaction journal");
     for part in ["old", "new", "absent"] {
         let dir = active.join(part);
         ensure!(
@@ -236,7 +267,12 @@ fn rollback(active: &Path) -> Result<()> {
             }
         }
     }
-    let trash = tempfile::tempdir_in(active.parent().unwrap())?;
-    fs::rename(active, trash.path().join("rolled-back"))?;
+    // After a crash even a syntactically valid journal may contain user data.
+    // Keep displaced files and unknown entries available for manual inspection.
+    let recovered = tempfile::Builder::new()
+        .prefix("recovered-")
+        .tempdir_in(active.parent().unwrap())?;
+    fs::rename(active, recovered.path().join("rolled-back"))?;
+    eprintln!("Recovered files retained at {}", recovered.keep().display());
     Ok(())
 }

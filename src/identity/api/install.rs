@@ -136,12 +136,7 @@ impl Client {
         let source = format!("forma-api+{}#{}", self.base, role.name());
         let old: Option<Lock> = locked
             .map(|path| -> Result<_> {
-                let meta = path.symlink_metadata()?;
-                ensure!(
-                    meta.is_file() && meta.len() <= cache::META,
-                    "invalid lockfile"
-                );
-                let lock: Lock = toml::from_str(&fs::read_to_string(path)?)
+                let lock: Lock = toml::from_str(&crate::local::lock_text(path)?)
                     .map_err(|_| anyhow::anyhow!("invalid lockfile"))?;
                 lock.validate()?;
                 ensure!(
@@ -234,6 +229,18 @@ impl Client {
             stage.path().join("forma.lock"),
             toml::to_string_pretty(&lock)?,
         )?;
+        #[derive(serde::Serialize)]
+        struct Experience<'a> {
+            schema: u32,
+            dependencies: &'a Requirements,
+        }
+        fs::write(
+            stage.path().join("experience.toml"),
+            toml::to_string_pretty(&Experience {
+                schema: 1,
+                dependencies: &lock.roots,
+            })?,
+        )?;
         fs::rename(stage.path(), dest)?;
         println!(
             "Installed {} private packages for {}",
@@ -242,6 +249,28 @@ impl Client {
         );
         Ok(())
     }
+}
+pub(crate) fn validate_private_pin(pin: &Pin) -> Result<()> {
+    let (base, role) = pin
+        .source
+        .strip_prefix("forma-api+")
+        .and_then(|s| s.split_once('#'))
+        .context("invalid private source")?;
+    let origin = base
+        .strip_suffix("/v1/")
+        .context("invalid private registry base")?;
+    let normalized = super::endpoint(origin)?;
+    let role: Role = clap::ValueEnum::from_str(role, false)
+        .map_err(|_| anyhow::anyhow!("invalid private role"))?;
+    ensure!(
+        normalized.as_str() == base
+            && normalized
+                .join(&route(&pin.id, &pin.version, role))?
+                .as_str()
+                == pin.origin,
+        "private artifact origin or role mismatch"
+    );
+    Ok(())
 }
 fn route(id: &str, version: &str, role: Role) -> String {
     format!("artifacts/{id}/{version}/{}", role.name())

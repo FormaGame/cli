@@ -1,8 +1,8 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use forma::local::{self, Edit, Options};
-use forma::{archive::Project, package_id};
-use std::{fs, path::PathBuf};
+use forma::{archive::Project, developer};
+use std::path::PathBuf;
 
 #[derive(Parser)]
 #[command(version, about = "Forma package tools")]
@@ -40,13 +40,12 @@ enum Command {
     Publish(forma::identity::publish::Args),
     #[command(flatten)]
     Identity(forma::identity::Command),
-    /// Create a resource or bundle in a new directory
-    New {
-        name: String,
+    #[command(flatten)]
+    Developer(developer::Action),
+    /// Restore damaged resources using the existing lock, retaining backups
+    Repair {
         #[arg(long)]
-        namespace: String,
-        #[arg(long = "type", default_value = "resource", value_parser = ["resource", "bundle"])]
-        kind: String,
+        dry_run: bool,
     },
     /// Create an experience in the current directory
     Init,
@@ -160,54 +159,16 @@ fn main() -> Result<std::process::ExitCode> {
             },
         )?,
         Command::Tree => forma::local::tree()?,
-        Command::New {
-            name,
-            namespace,
-            kind,
-        } => {
-            forma::namespace(&namespace)?;
-            let id = format!("{namespace}.{name}");
-            package_id(&id)?;
-            let root = PathBuf::from(&name);
-            fs::create_dir(&root)?;
-            fs::create_dir(root.join("dist"))?;
-            fs::write(root.join(".gitignore"), "/dist/\n/.forma/\n")?;
-            fs::write(root.join("README.md"), format!("# {name}\n"))?;
-            let mut manifest = format!(
-                r#"schema = 1
-
-[package]
-id = "{id}"
-name = "{name}"
-version = "1.0.0"
-type = "{kind}"
-
-"#
-            );
-            if kind == "resource" {
-                for dir in ["client", "server", "shared"] {
-                    fs::create_dir(root.join(dir))?;
-                }
-                for script in ["client/main.lua", "server/main.lua", "shared/config.lua"] {
-                    fs::write(root.join(script), "-- Forma resource\n")?;
-                }
-                manifest.push_str(
-                    r#"[scripts]
-client = ["client/main.lua"]
-server = ["server/main.lua"]
-shared = ["shared/config.lua"]
-
-[files]
-include = ["client/**", "server/**", "shared/**", "ui/**", "README.md", "LICENSE"]
-exclude = ["tests/**", "**/*.tmp"]
-
-"#,
-                );
-            }
-            manifest.push_str("[dependencies]\n");
-            fs::write(root.join("package.toml"), manifest)?;
-            println!("Created {id}");
-        }
+        Command::Developer(cmd) => return developer::run(cmd),
+        Command::Repair { dry_run } => local::apply(
+            None,
+            Options {
+                locked: true,
+                repair: true,
+                dry_run,
+                ..opts
+            },
+        )?,
         Command::Validate { path } => {
             println!("Valid {}", Project::load(&path)?.manifest().package.id)
         }

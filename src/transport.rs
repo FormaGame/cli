@@ -11,6 +11,15 @@ pub fn url(raw: &str) -> Result<Url> {
         !raw.chars().any(|c| c.is_control() || c.is_whitespace()),
         "invalid URL"
     );
+    let (_, tail) = raw.split_once("://").context("expected absolute URL")?;
+    let authority = tail.split(['/', '?', '#']).next().unwrap_or_default();
+    ensure!(
+        !authority.is_empty()
+            && !authority.contains('@')
+            && !authority.ends_with(':')
+            && !raw.contains('\\'),
+        "invalid URL authority"
+    );
     let url = Url::parse(raw).context("invalid registry or artifact URL")?;
     ensure!(
         url.username().is_empty()

@@ -3,7 +3,7 @@
 use super::{Experience, experience_file, transaction};
 use crate::{namespace, package_id, registry};
 use anyhow::{Context, Result, ensure};
-use std::{collections::BTreeSet, fs};
+use std::collections::BTreeSet;
 use toml_edit::{DocumentMut, Item, Table, value};
 
 #[derive(clap::Subcommand)]
@@ -18,7 +18,11 @@ pub enum RegistryCommand {
 
 impl Experience {
     pub(super) fn parse(text: &str) -> Result<Self> {
-        let exp: Self =
+        ensure!(
+            text.len() as u64 <= super::EXP_LIMIT,
+            "experience exceeds 2 MiB"
+        );
+        let mut exp: Self =
             toml::from_str(text).map_err(|_| anyhow::anyhow!("invalid experience manifest"))?;
         ensure!(exp.schema == 1, "unsupported experience schema");
         let mut urls = BTreeSet::new();
@@ -43,7 +47,18 @@ impl Experience {
             );
             archive.validate()?;
         }
-        for id in exp.sources.keys() {
+        for archive in exp.unlisted.values_mut() {
+            archive.url = crate::transport::url(&archive.url)?.to_string();
+        }
+        ensure!(
+            exp.dependencies.len() <= 256,
+            "too many direct dependencies"
+        );
+        for req in exp.dependencies.values() {
+            semver::VersionReq::parse(req).context("invalid dependency requirement")?;
+        }
+        for (id, path) in &exp.sources {
+            super::local_path(path)?;
             ensure!(
                 exp.binding(id).is_none(),
                 "source changed for {id}: conflicting path and registry bindings"
@@ -94,7 +109,7 @@ pub(crate) fn select(raw: Option<String>, id: Option<&str>) -> Result<String> {
         ensure!(raw.is_none(), "unknown registry alias");
         return Ok(registry::OFFICIAL.into());
     };
-    let exp = Experience::parse(&fs::read_to_string(file)?)?;
+    let exp = Experience::parse(&super::read_experience(file)?)?;
     let root = match raw {
         Some(name) => exp.alias(&name)?,
         None => match id {
@@ -121,7 +136,7 @@ pub(super) fn bind(doc: &mut DocumentMut, target: &str, name: &str) -> Result<()
 pub fn manage(cmd: RegistryCommand) -> Result<()> {
     let _guard = transaction::begin()?;
     let file = experience_file()?.context("run forma init first")?;
-    let text = fs::read_to_string(file)?;
+    let text = super::read_experience(file)?;
     let exp = Experience::parse(&text)?;
     let mut doc = text
         .parse::<DocumentMut>()

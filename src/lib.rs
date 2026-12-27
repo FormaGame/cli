@@ -1,5 +1,6 @@
 pub mod archive;
 pub mod cache;
+pub mod developer;
 pub mod governance;
 pub mod identity;
 pub mod local;

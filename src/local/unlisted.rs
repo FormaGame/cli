@@ -14,6 +14,16 @@ pub(super) struct Archive {
     pub sha256: String,
 }
 
+pub(super) fn read_entries<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<std::collections::BTreeMap<String, Archive>, D::Error> {
+    let entries = std::collections::BTreeMap::<String, toml::Table>::deserialize(d)?;
+    entries
+        .into_iter()
+        .map(|(id, table)| Ok((id, table.try_into().map_err(serde::de::Error::custom)?)))
+        .collect()
+}
+
 impl Archive {
     pub fn validate(&self) -> Result<()> {
         let url = transport::url(&self.url)?;

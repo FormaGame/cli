@@ -2,7 +2,7 @@
 use crate::archive::Project;
 use anyhow::{Context, Result, ensure};
 use semver::Version;
-use std::{fs, io::Write, path::Path};
+use std::{io::Write, path::Path};
 use toml_edit::DocumentMut;
 
 pub fn run(root: &Path, change: Option<String>) -> Result<()> {
@@ -46,7 +46,7 @@ pub fn run(root: &Path, change: Option<String>) -> Result<()> {
     tmp.write_all(updated.as_bytes())?;
     let meta = path.symlink_metadata()?;
     ensure!(
-        meta.is_file() && fs::read(&path)? == original,
+        meta.is_file() && crate::signing::read(&path, 256 * 1024)? == original,
         "manifest changed while editing"
     );
     tmp.as_file().set_permissions(meta.permissions())?;

@@ -24,3 +24,5 @@ A locked install can materialize missing resources. Registry pins bind both the 
 Withdrawal normally excludes a release. With `allow_locked_yanked = true` under [policy], --locked and --frozen may reuse the exact prior pin with matching source, artifact URL and checksum. Ordinary resolution and updates still exclude it. Suspension overrides this exception. Offline operation sees only cached policy and status.
 
 Before reusing an existing graph the CLI checks for duplicate IDs, missing dependencies, cycles, disconnected pins, inconsistent direct requirements and unsorted or duplicate edges. A malformed lock cannot authorize pruning.
+
+The lockfile limit is 16 MiB (16,777,216 bytes). A complete exact requirement with explicit build metadata such as =1.2.3+mac selects that build in both resolution and lock validation. Ordinary ranges and exact requirements without a build keep standard SemVer matching. Prereleases require an applicable prerelease comparator. Writers sort packages by ID and readers accept unsorted package records. Dependency edges remain strictly sorted and unique.

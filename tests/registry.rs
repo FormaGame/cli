@@ -736,6 +736,22 @@ fn unlisted_urls_require_a_trusted_digest_and_preserve_the_origin() {
     f.fail(&["add", &format!("{}/other.forma", f.base), "--sha256", &sha]);
     assert_eq!(before, f.read("forma.lock"));
     assert_eq!(log, *f.requests.lock().unwrap());
+    let original = f.read("experience.toml");
+    f.set(
+        "experience.toml",
+        original.replace(&url, &format!("{}/different.forma", f.base)),
+    );
+    for args in [
+        &["install"][..],
+        &["install", "--frozen"],
+        &["outdated"],
+        &["update"],
+        &["add", "team.lib"],
+    ] {
+        assert!(f.fail(args).contains("source changed"));
+    }
+    assert_eq!(log, *f.requests.lock().unwrap());
+    f.set("experience.toml", original);
     f.ok(&["remove", "team.lib"]);
     assert!(!f.read("experience.toml").contains(&url));
 }
@@ -865,4 +881,30 @@ fn reviewed_package_reaches_an_experience_and_updates_after_a_patch() {
         );
         f.ok(&["install", "--frozen"]);
     }
+}
+
+#[test]
+fn binding_changes_fail_before_resolution_across_commands() {
+    let a = Fixture::new();
+    let b = Fixture::new();
+    a.release("lib", "1.0.0", "", false);
+    a.ok(&["registry", "add", "studio", &a.base]);
+    a.ok(&["add", "team.lib", "--registry", "studio"]);
+    let lock = a.read("forma.lock");
+    a.set(
+        "experience.toml",
+        a.read("experience.toml").replace(&a.base, &b.base),
+    );
+    for args in [
+        &["install"][..],
+        &["add", "team.lib"],
+        &["install", "--locked"],
+        &["install", "--offline"],
+        &["outdated"],
+        &["update"],
+    ] {
+        assert!(a.fail(args).contains("source changed"));
+    }
+    assert!(b.requests.lock().unwrap().is_empty());
+    assert_eq!(lock, a.read("forma.lock"));
 }

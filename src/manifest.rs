@@ -62,7 +62,27 @@ pub struct Files {
 }
 
 pub fn parse(bytes: &[u8]) -> Result<Manifest> {
-    let m: Manifest = toml::from_str(std::str::from_utf8(bytes)?).map_err(|e| {
+    ensure!(bytes.len() <= 256 * 1024, "package.toml exceeds 256 KiB");
+    let text = std::str::from_utf8(bytes)?;
+    let shape: toml::Table = toml::from_str(text).map_err(|e| {
+        anyhow::anyhow!(
+            "invalid package.toml near byte {}",
+            e.span().map_or(0, |s| s.start)
+        )
+    })?;
+    for key in [
+        "package",
+        "scripts",
+        "distribution",
+        "files",
+        "dependencies",
+    ] {
+        ensure!(
+            shape.get(key).is_none_or(toml::Value::is_table),
+            "expected [{key}] table"
+        );
+    }
+    let m: Manifest = toml::from_str(text).map_err(|e| {
         anyhow::anyhow!(
             "invalid package.toml near byte {}",
             e.span().map_or(0, |s| s.start)
@@ -105,7 +125,7 @@ pub fn parse(bytes: &[u8]) -> Result<Manifest> {
         .into_iter()
         .flatten()
     {
-        let u = url::Url::parse(link).context("invalid metadata URL")?;
+        let u = crate::transport::url(link).context("invalid metadata URL")?;
         ensure!(
             u.scheme() == "https"
                 && u.username().is_empty()
@@ -237,12 +257,14 @@ impl Selection {
 impl Manifest {
     pub fn check_files(&self, names: &BTreeSet<&str>) -> Result<()> {
         let scripts = &self.scripts;
+        let mut declared = BTreeSet::new();
         for file in scripts
             .client
             .iter()
             .chain(&scripts.server)
             .chain(&scripts.shared)
         {
+            ensure!(declared.insert(file), "duplicate script {file}");
             ensure!(file.ends_with(".lua"), "expected .lua script");
             safe_path(file)?;
             ensure!(

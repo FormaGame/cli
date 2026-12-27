@@ -49,7 +49,8 @@ impl Project {
                 .is_file(),
             "expected regular package.toml"
         );
-        let data = bounded(File::open(path)?, 256 * 1024)?;
+        let data = bounded(File::open(path)?, 256 * 1024)
+            .context("could not read package.toml (maximum 256 KiB)")?;
         let manifest = manifest::parse(&data)?;
         let selection = Selection::new(&manifest)?;
         let mut remaining = LIMIT - data.len() as u64;

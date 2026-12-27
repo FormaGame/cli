@@ -1,5 +1,6 @@
 //! Experience-owned bindings and transactional installation.
 pub mod bindings;
+pub(crate) mod development;
 mod unlisted;
 use crate::{
     archive::Project,
@@ -15,6 +16,19 @@ use std::{collections::BTreeMap, fs, io::Write, path::Path};
 use toml_edit::{DocumentMut, Item, Table, value};
 
 const EXPERIENCE: &str = "experience.toml";
+pub(crate) const LOCK_LIMIT: u64 = 16 * 1024 * 1024;
+const EXP_LIMIT: u64 = 2 * 1024 * 1024;
+fn read_experience(file: &str) -> Result<String> {
+    Ok(String::from_utf8(
+        crate::signing::read(Path::new(file), EXP_LIMIT)
+            .context("expected regular experience manifest up to 2 MiB")?,
+    )?)
+}
+pub(crate) fn lock_text(path: &Path) -> Result<String> {
+    Ok(String::from_utf8(
+        crate::signing::read(path, LOCK_LIMIT).context("expected regular lockfile up to 16 MiB")?,
+    )?)
+}
 const LOCK: &str = "forma.lock";
 
 pub(crate) fn experience_file() -> Result<Option<&'static str>> {
@@ -54,12 +68,13 @@ struct Experience {
     dependencies: Requirements,
     #[serde(default)]
     sources: Requirements,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "unlisted::read_entries")]
     unlisted: BTreeMap<String, unlisted::Archive>,
 }
 
 #[derive(Default)]
 pub struct Options {
+    pub repair: bool,
     pub locked: bool,
     pub offline: bool,
     pub registry: Option<String>,
@@ -82,7 +97,13 @@ pub fn init(registry: Option<&str>) -> Result<()> {
 
 fn local_path(origin: &str) -> Result<&Path> {
     ensure!(
-        !origin.contains("://")
+        !origin.trim().is_empty()
+            && origin.trim() == origin
+            && (!origin.contains(':')
+                || (cfg!(windows)
+                    && Path::new(origin).is_absolute()
+                    && !origin.get(2..).unwrap_or(":").contains(':')))
+            && !origin.contains("://")
             && !origin.starts_with("//")
             && !origin.starts_with("\\\\")
             && !origin.chars().any(char::is_control),
@@ -229,6 +250,7 @@ fn edit_manifest(doc: &mut DocumentMut, edit: Edit, offline: bool) -> Result<Opt
 }
 
 fn read_lock() -> Result<Lock> {
+    ensure!(!Path::new(LOCK).is_symlink(), "expected regular forma.lock");
     if !Path::new(LOCK).try_exists()? {
         return Ok(Lock::default());
     }
@@ -236,7 +258,7 @@ fn read_lock() -> Result<Lock> {
         fs::symlink_metadata(LOCK)?.is_file(),
         "expected regular forma.lock"
     );
-    let lock: Lock = toml::from_str(&fs::read_to_string(LOCK)?)
+    let lock: Lock = toml::from_str(&lock_text(Path::new(LOCK))?)
         .map_err(|_| anyhow::anyhow!("invalid forma.lock"))?;
     lock.validate()?;
     Ok(lock)
@@ -292,9 +314,17 @@ fn report(old: &Lock, next: &Lock, available: &Catalog, outdated: bool) {
 }
 
 pub fn apply(edit: Option<Edit>, opts: Options) -> Result<()> {
-    let _guard = transaction::begin()?;
+    let _guard = if opts.repair && opts.dry_run {
+        ensure!(
+            !Path::new(".forma/active").try_exists()?,
+            "interrupted installation. Run forma install to recover before previewing repair"
+        );
+        None
+    } else {
+        Some(transaction::begin()?)
+    };
     let experience = experience_file()?.context("run forma init first")?;
-    let original = fs::read_to_string(experience)?;
+    let original = read_experience(experience)?;
     let edit_requested = edit.is_some() || opts.registry.is_some();
     let removal = match &edit {
         Some(Edit::Remove(id)) => Some(id.clone()),
@@ -386,6 +416,21 @@ pub fn apply(edit: Option<Edit>, opts: Options) -> Result<()> {
             old.package.iter().any(|p| p.id == *target),
             "package is not installed"
         );
+    }
+    ensure!(
+        !old.package
+            .iter()
+            .any(|p| p.source.starts_with("forma-api+")),
+        "private experience requires authenticated API replay to a new destination"
+    );
+    for pin in &old.package {
+        if exp.dependencies.contains_key(&pin.id) && refresh.as_ref() != Some(&pin.id) {
+            ensure!(
+                development::binding_matches(&exp, pin)?,
+                "source changed for {}",
+                pin.id
+            );
+        }
     }
     let mut available = catalog(&exp)?;
     let mut remote = BTreeMap::<String, Registry>::new();
@@ -488,13 +533,41 @@ pub fn apply(edit: Option<Edit>, opts: Options) -> Result<()> {
             entries.remove(&id);
         }
     }
+    let mut repairs = std::collections::BTreeSet::new();
+    if opts.repair {
+        ensure!(
+            !Path::new("resources").is_symlink(),
+            "unsafe resources directory"
+        );
+        for pin in &next.package {
+            if pin.kind == "resource" {
+                let path = Path::new("resources").join(&pin.id);
+                if let Err(reason) = transaction::verify_installed(pin, &path) {
+                    println!("Restore {} from locked source ({reason})", pin.id);
+                    repairs.insert(pin.id.clone());
+                }
+            }
+        }
+        if repairs.is_empty() {
+            println!("All locked resources intact");
+        }
+        if opts.dry_run || repairs.is_empty() {
+            return Ok(());
+        }
+    }
     let updated = doc.to_string();
+    ensure!(
+        updated.len() as u64 <= EXP_LIMIT,
+        "experience exceeds 2 MiB"
+    );
     let mut tx = transaction::Stage::new()?;
     if edit_requested && original != updated {
         tx.write(experience, &updated)?;
     }
     if old != next {
-        tx.write(LOCK, &toml::to_string_pretty(&next)?)?;
+        let text = toml::to_string_pretty(&next)?;
+        ensure!(text.len() as u64 <= LOCK_LIMIT, "lockfile exceeds 16 MiB");
+        tx.write(LOCK, &text)?;
     }
     for pin in &old.package {
         if pin.kind == "resource"
@@ -528,9 +601,13 @@ pub fn apply(edit: Option<Edit>, opts: Options) -> Result<()> {
             .package
             .iter()
             .find(|p| p.id == pin.id && p.kind == "resource");
-        tx.install(pin, previous, &project)?;
+        if repairs.contains(&pin.id) {
+            tx.repair(pin, &project)?;
+        } else {
+            tx.install(pin, previous, &project)?;
+        }
     }
-    tx.commit()?;
+    tx.finish(opts.repair)?;
     println!("Resolved {} packages", next.package.len());
     Ok(())
 }
