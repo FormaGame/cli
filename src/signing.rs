@@ -107,13 +107,13 @@ impl Command {
                     .map_err(|_| anyhow::anyhow!("key generation failed"))?;
                 let pair = Ed25519KeyPair::from_pkcs8(doc.as_ref())
                     .map_err(|_| anyhow::anyhow!("invalid generated key"))?;
-                let mut builder = fs::DirBuilder::new();
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::DirBuilderExt;
-                    builder.mode(0o700);
+                    fs::DirBuilder::new().mode(0o700).create(&directory)?;
                 }
-                builder.create(&directory)?;
+                #[cfg(not(unix))]
+                fs::create_dir(&directory)?;
                 write_new(&directory.join("signing.key"), doc.as_ref())?;
                 write_new(&directory.join("signing.pub"), pair.public_key().as_ref())?;
                 println!("Ed25519 key {}", cache::digest(pair.public_key().as_ref()));
