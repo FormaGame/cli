@@ -22,6 +22,7 @@ impl App {
     fn run(&self, args: &[&str], success: bool) -> String {
         let out = Command::new(env!("CARGO_BIN_EXE_forma"))
             .current_dir(self.root())
+            .env("FORMA_DATA_DIR", self.root().join(".test-data"))
             .args(args)
             .output()
             .unwrap();

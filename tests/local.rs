@@ -144,6 +144,7 @@ fn local_cli() {
     let run = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_forma"))
             .current_dir(d.path())
+            .env("FORMA_DATA_DIR", d.path().join(".test-data"))
             .args(args)
             .output()
             .unwrap()

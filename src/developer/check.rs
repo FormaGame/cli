@@ -14,17 +14,7 @@ use std::{
 
 fn compiler() -> Option<PathBuf> {
     let cwd = env::current_dir().ok()?.canonicalize().ok()?;
-    // Restrict automatic discovery to absolute PATH entries outside the project.
-    let mut paths = Vec::new();
-    if let Some(path) = env::var_os("FORMA_LUAC") {
-        paths.push(PathBuf::from(path))
-    } else {
-        for dir in env::split_paths(&env::var_os("PATH")?) {
-            for name in ["luac5.4", "luac54", "luac"] {
-                paths.push(dir.join(format!("{name}{}", env::consts::EXE_SUFFIX)));
-            }
-        }
-    }
+    let paths = [PathBuf::from(env::var_os("FORMA_LUAC")?)];
     paths
         .into_iter()
         .filter(|p| p.is_absolute() && p.is_file())
@@ -45,9 +35,6 @@ pub(super) struct Tools {
     sdk: Option<sdk::Sdk>,
 }
 impl Tools {
-    pub fn has_compiler(&self) -> bool {
-        self.compiler.is_some()
-    }
     pub fn discover() -> Self {
         Self {
             compiler: compiler(),
@@ -74,6 +61,15 @@ impl Tools {
                     "Lua syntax error in {name}. Run luac -p on that file for details"
                 );
                 sent?;
+            } else {
+                // Parse as text only. Never call the compiled function.
+                mlua::Lua::new_with(mlua::StdLib::NONE, mlua::LuaOptions::default())
+                    .map_err(|_| anyhow::anyhow!("Lua parser unavailable"))?
+                    .load(bytes)
+                    .set_mode(mlua::ChunkMode::Text)
+                    .set_name(name)
+                    .into_function()
+                    .map_err(|e| anyhow::anyhow!("Lua syntax error in {name}: {e}"))?;
             }
             if let Some(sdk) = &self.sdk {
                 for line in String::from_utf8_lossy(bytes).lines() {
@@ -169,37 +165,84 @@ pub fn report(json: bool, doctor: bool) -> Result<ExitCode> {
         ),
     );
     let tools = Tools::discover();
-    match &tools.sdk {
-        Some(s) => add(
+    match sdk::default_version() {
+        Ok(default) => add(
+            "default",
+            "pass",
+            default.unwrap_or_else(|| "No default SDK".into()),
+        ),
+        Err(e) => add(
+            "storage",
+            "failed",
+            if json {
+                "Cannot access SDK data. Check permissions and sdks.json".into()
+            } else {
+                format!("Check Forma data permissions and sdks.json. {e}")
+            },
+        ),
+    }
+    if let Some(s) = &tools.sdk {
+        add(
             "sdk",
             if s.compatible() { "pass" } else { "warning" },
-            format!("SDK {} with LuaLS declarations", s.version),
-        ),
-        None => add(
+            format!(
+                "SDK {} · API contract {} · {}",
+                s.version,
+                s.contract(),
+                s.source()
+            ),
+        );
+        if Path::new("package.toml").exists() || experience_file().ok().flatten().is_some() {
+            if s.linked() {
+                add(
+                    "annotations",
+                    "pass",
+                    "Project declarations match the selected SDK".into(),
+                );
+            } else {
+                add(
+                    "annotations",
+                    "warning",
+                    "Editor declarations missing or stale. Run forma sdk repair".into(),
+                );
+            }
+        }
+    } else if sdk::current().is_err() {
+        add(
+            "sdk",
+            "failed",
+            "SDK integrity or selection failed. Run forma sdk repair or install the pinned SDK"
+                .into(),
+        );
+    } else {
+        add(
             "sdk",
             "warning",
-            "SDK missing or invalid. Run forma sdk install --path <SDK>".into(),
-        ),
+            "No SDK selected. Run forma sdk install".into(),
+        );
     }
-    if tools.compiler.is_some() {
-        add("lua", "pass", "Lua 5.4 compiler available".into())
-    } else {
-        add(
-            "lua",
-            "warning",
-            "Lua syntax skipped. Set FORMA_LUAC to an absolute Lua 5.4 compiler path".into(),
-        )
-    }
-    if env::var_os("FORMA_CLIENT").is_none() {
+    add(
+        "lua",
+        "pass",
+        if tools.compiler.is_some() {
+            "External Lua 5.4 compiler available"
+        } else {
+            "Built-in Lua 5.4 syntax checker"
+        }
+        .into(),
+    );
+    if client(None).is_ok() {
         add(
             "client",
-            "not_applicable",
-            "No development client configured".into(),
-        )
-    } else if client(None).is_ok() {
-        add("client", "pass", "Configured executable found".into())
+            "pass",
+            "Development executable found. Native compatibility unverified".into(),
+        );
     } else {
-        add("client", "warning", "Invalid FORMA_CLIENT".into())
+        add(
+            "client",
+            "warning",
+            "Missing or invalid client. Run forma config set client <absolute-executable>".into(),
+        );
     }
     let mut checked_lua = false;
     let mut validate = |project: &Project| -> Result<Vec<String>> {
@@ -224,24 +267,8 @@ pub fn report(json: bool, doctor: bool) -> Result<ExitCode> {
             let project = Project::load(Path::new("."))?;
             add("package", "pass", project.manifest().package.id.clone());
             add("installation", "not_applicable", "Package source".into());
-            if project.manifest().package.kind == "resource"
-                && let Some(sdk) = &tools.sdk
-                && let Ok(config) = crate::signing::read(Path::new(".luarc.json"), 256 * 1024)
-                && String::from_utf8_lossy(&config).contains(".forma/forma.lua")
-            {
-                if sdk.linked() {
-                    add(
-                        "annotations",
-                        "pass",
-                        "Project declarations match the selected SDK".into(),
-                    );
-                } else {
-                    add(
-                        "annotations",
-                        "warning",
-                        "Project declarations missing or stale. Run forma sdk link".into(),
-                    );
-                }
+            if let Some(sdk) = &tools.sdk {
+                sdk.check_runtime(&project)?;
             }
             if !doctor {
                 for msg in validate(&project)? {
@@ -250,6 +277,9 @@ pub fn report(json: bool, doctor: bool) -> Result<ExitCode> {
             }
         } else if let Some(file) = exp {
             let count = development::inspect(|project| {
+                if let Some(sdk) = &tools.sdk {
+                    sdk.check_runtime(project)?;
+                }
                 if !doctor {
                     for msg in validate(project)? {
                         add("api", "warning", msg)
@@ -273,7 +303,7 @@ pub fn report(json: bool, doctor: bool) -> Result<ExitCode> {
         }
         Ok(())
     })();
-    if result.is_ok() && checked_lua && tools.has_compiler() {
+    if result.is_ok() && checked_lua {
         add(
             "syntax",
             "pass",

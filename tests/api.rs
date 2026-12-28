@@ -494,6 +494,7 @@ fn offline_check_validates_private_artifact_origins() {
     let check = || {
         Command::new(env!("CARGO_BIN_EXE_forma"))
             .current_dir(&root)
+            .env("FORMA_DATA_DIR", lab.dir.path().join(".test-data"))
             .args(["check", "--offline", "--json"])
             .output()
             .unwrap()

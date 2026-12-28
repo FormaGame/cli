@@ -12,9 +12,12 @@ use templates::Template;
 
 #[derive(clap::Subcommand)]
 pub enum Action {
-    /// Create a resource, bundle or development experience
+    /// Create a ready-to-run starter or choose a package template
     New {
         name: String,
+        /// Fail instead of prompting to install a missing SDK
+        #[arg(long)]
+        non_interactive: bool,
         #[arg(long)]
         namespace: Option<String>,
         #[arg(long="type",alias="kind",value_parser=["resource","bundle"],conflicts_with="template")]
@@ -22,9 +25,13 @@ pub enum Action {
         #[arg(long, value_enum)]
         template: Option<Template>,
     },
-    /// Manage local Lua SDK checkouts
-    #[command(subcommand)]
-    Sdk(sdk::Action),
+    /// Install, verify and manage Lua SDK releases
+    Sdk(sdk::Args),
+    /// Remember a trusted client executable for future launches
+    Config {
+        #[command(subcommand)]
+        action: Config,
+    },
     /// Inspect the local development environment
     Doctor {
         #[arg(long)]
@@ -44,7 +51,7 @@ pub enum Action {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Watch local directory sources and refresh verified installations
+    /// Launch a configured client and watch local sources (--once only refreshes unless --client is supplied)
     Dev {
         #[arg(long)]
         experience: Option<PathBuf>,
@@ -55,10 +62,42 @@ pub enum Action {
     },
 }
 
+#[derive(clap::Subcommand)]
+pub enum Config {
+    Set {
+        #[arg(value_parser=["client"])]
+        key: String,
+        path: PathBuf,
+    },
+}
 fn client(path: Option<PathBuf>) -> Result<PathBuf> {
-    let raw = path
-        .or_else(|| env::var_os("FORMA_CLIENT").map(PathBuf::from))
-        .context("set FORMA_CLIENT or pass --client")?;
+    let raw = if let Some(raw) = path {
+        raw
+    } else if let Some(saved) = sdk::configured_client()? {
+        saved
+    } else if let Some(raw) = env::var_os("FORMA_CLIENT") {
+        PathBuf::from(raw)
+    } else {
+        let known = if cfg!(windows) {
+            vec![
+                PathBuf::from(r"C:\Program Files\Forma\Forma.exe"),
+                PathBuf::from(r"C:\Program Files\Forma\Forma\Binaries\Win64\Forma.exe"),
+            ]
+        } else if cfg!(target_os = "macos") {
+            vec![PathBuf::from(
+                "/Applications/Forma.app/Contents/MacOS/Forma",
+            )]
+        } else {
+            vec![PathBuf::from("/opt/forma/Forma")]
+        };
+        let cwd = env::current_dir()?.canonicalize()?;
+        known
+            .into_iter()
+            .find(|p| p.is_file() && p.canonicalize().is_ok_and(|full| !full.starts_with(&cwd)))
+            .context(
+                "No development client found. Run forma config set client <absolute-executable>",
+            )?
+    };
     ensure!(raw.is_absolute(), "provide an absolute client path");
     let path = raw.canonicalize().context("client executable missing")?;
     ensure!(path.is_file(), "expected client executable");
@@ -98,6 +137,7 @@ fn client(path: Option<PathBuf>) -> Result<PathBuf> {
 }
 
 fn launch(path: Option<PathBuf>, dry: bool, wait: bool) -> Result<()> {
+    let remember = path.is_some() && !dry;
     let exe = client(path)?;
     let dir = env::current_dir()?;
     let arg = format!(
@@ -106,20 +146,30 @@ fn launch(path: Option<PathBuf>, dry: bool, wait: bool) -> Result<()> {
     );
     println!("Client: {}\nArgument: {arg}", exe.display());
     if !dry {
-        let mut cmd = Command::new(exe);
+        let mut cmd = Command::new(&exe);
         cmd.arg(arg);
+        let mut child = cmd.spawn()?;
+        if remember {
+            sdk::set_client(exe)?;
+        }
         if wait {
-            ensure!(cmd.status()?.success(), "client failed");
-        } else {
-            cmd.spawn()?;
+            ensure!(child.wait()?.success(), "client failed");
         }
     }
     Ok(())
 }
-pub fn run(action: Action) -> Result<ExitCode> {
+pub fn run(action: Action, offline: bool) -> Result<ExitCode> {
     match action {
         Action::New {
             name,
+            namespace: None,
+            template: None,
+            kind: None,
+            non_interactive,
+        } => templates::starter(&name, offline, non_interactive)?,
+        Action::New {
+            name,
+            non_interactive: _,
             namespace,
             template,
             kind,
@@ -132,7 +182,13 @@ pub fn run(action: Action) -> Result<ExitCode> {
                 Template::Resource
             }),
         )?,
-        Action::Sdk(cmd) => sdk::run(cmd)?,
+        Action::Sdk(cmd) => sdk::run(cmd, offline)?,
+        Action::Config {
+            action: Config::Set { path, .. },
+        } => {
+            sdk::set_client(client(Some(path))?)?;
+            println!("Saved development client");
+        }
         Action::Check { json } => return check::report(json, false),
         Action::Doctor { json } => return check::report(json, true),
         Action::Run {

@@ -159,7 +159,7 @@ fn main() -> Result<std::process::ExitCode> {
             },
         )?,
         Command::Tree => forma::local::tree()?,
-        Command::Developer(cmd) => return developer::run(cmd),
+        Command::Developer(cmd) => return developer::run(cmd, opts.offline),
         Command::Repair { dry_run } => local::apply(
             None,
             Options {

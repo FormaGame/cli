@@ -2,7 +2,22 @@
 
 `forma` is the command-line tool for creating, managing and publishing Forma packages. Use it to build resources, group packages into bundles and manage an experience’s dependencies.
 
-[Your First Forma Resource](docs/development.md) covers the development CLI, Lua SDK, command templates and local testing. These commands are available in the working source and await a new release.
+## Start a game
+
+This walkthrough needs the next CLI build. Released CLI versions through v0.1.2 use the older local SDK setup. See the [developer guide](docs/development.md) for building this revision.
+
+1. Download the CLI for your platform from [GitHub Releases](https://github.com/FormaGame/cli/releases), check the archive against `checksums.sha256`, and put the extracted `forma` or `forma.exe` on your PATH.
+2. Run `forma sdk install`. The CLI verifies and installs the official Lua SDK.
+3. Run `forma new my-game` to create a starter experience.
+4. Enter it with `cd my-game`.
+5. Run `forma dev` with a compatible Forma Development client. If the CLI cannot find it, run `forma config set client "D:\Forma\Forma.exe"` once with your actual path, then retry.
+6. Enter a world, open the command bar and type `/hello`. Expect **Hello from Forma!**
+
+Edit `packages/hello/client/main.lua`. After the CLI reports a refresh, enter `/dev resources reload demo.hello` in the game. Keep edits out of the managed `resources/` directory.
+
+A LuaLS editor extension enables autocomplete. The CLI supplies the declarations and Lua 5.4 syntax checks. The SDK and client are separate downloads. Shipping clients ignore local experiences.
+
+See [SDK management, templates and troubleshooting](docs/development.md) and the [Windows acceptance checklist](docs/runtime-integration.md).
 
 ## Build a resource
 

@@ -1,4 +1,24 @@
-# SDK 0.1.0 engineering handoff
+# Forma Development client integration
+
+The CLI and [SDK distribution](development.md) target Lua 5.4. The reviewed client is FormaGame/forma at `7a5fc317c2a84a0759554735b81bb2d35dbcf104`. Its resource subsystem accepts one `-FormaExperience=<absolute-directory>` argument, including a quoted whole argument. The CLI spawns the executable directly. Shipping builds ignore the flag. The CLI cannot determine whether an arbitrary executable implements the runtime.
+
+## Windows acceptance checklist
+
+- [ ] Use a clean user profile or a fresh absolute `FORMA_DATA_DIR`. Put the new Windows x64 CLI binary on PATH. Confirm `forma --version`.
+- [ ] Use a packaged Development client compatible with API 0.1.0. If outside a supported install location, run `forma config set client "D:\Forma Dev\Forma.exe"` once.
+- [ ] Run `forma sdk install` and `forma sdk info`. For the current release verify official 0.1.2, contract 0.1.0 and a verified signature. Repeat with `forma sdk install --offline`.
+- [ ] In a parent folder containing a space and a Unicode character, run `forma new my-game`, then `cd my-game`. Check that `forma doctor` and `forma check` verify one installed package. With LuaLS enabled check completion for `Forma.Commands.Register`.
+- [ ] Run `forma dev` without client arguments. Confirm one client launches, loads the intended experience and starts `demo.hello`. Enter a world and execute `/hello`. Record the actual result. Expect **Hello from Forma!**
+- [ ] Edit the greeting under `packages/hello/client/main.lua`. Wait for the disk refresh, then run `/dev resources reload demo.hello` and `/hello`. Confirm the edit appears. Save broken syntax and verify the previous installed bytes and lock remain unchanged. Restore valid source and retry.
+- [ ] Stop the watcher with Ctrl+C. Confirm the saved client selection survives a fresh terminal.
+
+## Handoff for automatic reload
+
+The client team should define a Development-only, authenticated local session with a protocol version, experience identity and supported contract. Agree on a message carrying resource ID and committed checksum. The client must validate the loaded experience and package ownership, preserve the working instance on failure and acknowledge the applied checksum or return a structured error. Define opt-in, timeout, disconnect and restart behaviour before adding CLI support. Keep manual reload as the fallback. The current CLI only reports disk refresh and sends no IPC.
+
+## Historical 0.1.0 review
+
+The following notes describe the earlier packaging baseline. See the [current developer guide](development.md) for SDK setup, bundled syntax checks and client discovery.
 
 ## CLI
 
