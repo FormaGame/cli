@@ -69,7 +69,14 @@ impl Tools {
                     .set_mode(mlua::ChunkMode::Text)
                     .set_name(name)
                     .into_function()
-                    .map_err(|e| anyhow::anyhow!("Lua syntax error in {name}: {e}"))?;
+                    .map_err(|e| {
+                        let msg = e.to_string();
+                        let line = msg
+                            .split(':')
+                            .find_map(|x| x.parse::<usize>().ok())
+                            .unwrap_or_default();
+                        anyhow::anyhow!("Lua syntax error in {name}:{line}")
+                    })?;
             }
             if let Some(sdk) = &self.sdk {
                 for line in String::from_utf8_lossy(bytes).lines() {
@@ -106,6 +113,8 @@ impl Tools {
 fn public_failure(message: &str) -> &'static str {
     const CATEGORIES: &[&str] = &[
         "Lua syntax error",
+        "unknown Framework capability",
+        "project runtime",
         "expected Lua source",
         "missing or excluded script",
         "duplicate script",
@@ -211,7 +220,7 @@ pub fn report(json: bool, doctor: bool) -> Result<ExitCode> {
         add(
             "sdk",
             "failed",
-            "SDK integrity or selection failed. Run forma sdk repair or install the pinned SDK"
+            "SDK integrity or selection failed. Framework requires 1.0.0. Migrate older projects in a copy or run forma sdk repair"
                 .into(),
         );
     } else {
@@ -231,18 +240,23 @@ pub fn report(json: bool, doctor: bool) -> Result<ExitCode> {
         }
         .into(),
     );
-    if client(None).is_ok() {
-        add(
-            "client",
-            "pass",
-            "Development executable found. Native compatibility unverified".into(),
-        );
-    } else {
-        add(
+    add(
+        "framework",
+        "pass",
+        format!(
+            "SDK target {} · source {} · fingerprint {}",
+            sdk::manifest::VERSION,
+            sdk::manifest::COMMIT,
+            sdk::manifest::FINGERPRINT
+        ),
+    );
+    match client::diagnosis() {
+        Ok(note) => add("client", "pass", note),
+        Err(e) => add(
             "client",
             "warning",
-            "Missing or invalid client. Run forma config set client <absolute-executable>".into(),
-        );
+            format!("Developer session blocked. {e}"),
+        ),
     }
     let mut checked_lua = false;
     let mut validate = |project: &Project| -> Result<Vec<String>> {

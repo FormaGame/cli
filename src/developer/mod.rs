@@ -1,5 +1,7 @@
 mod check;
+mod client;
 mod sdk;
+mod session;
 mod templates;
 mod watch;
 use anyhow::{Context, Result, ensure};
@@ -15,7 +17,7 @@ pub enum Action {
     /// Create a ready-to-run starter or choose a package template
     New {
         name: String,
-        /// Fail instead of prompting to install a missing SDK
+        /// Run unattended (SDK resolution is automatic)
         #[arg(long)]
         non_interactive: bool,
         #[arg(long)]
@@ -59,6 +61,9 @@ pub enum Action {
         client: Option<PathBuf>,
         #[arg(long)]
         once: bool,
+        /// Only refresh files, without a native session
+        #[arg(long, conflicts_with = "client")]
+        watch_only: bool,
     },
 }
 
@@ -70,75 +75,9 @@ pub enum Config {
         path: PathBuf,
     },
 }
-fn client(path: Option<PathBuf>) -> Result<PathBuf> {
-    let raw = if let Some(raw) = path {
-        raw
-    } else if let Some(saved) = sdk::configured_client()? {
-        saved
-    } else if let Some(raw) = env::var_os("FORMA_CLIENT") {
-        PathBuf::from(raw)
-    } else {
-        let known = if cfg!(windows) {
-            vec![
-                PathBuf::from(r"C:\Program Files\Forma\Forma.exe"),
-                PathBuf::from(r"C:\Program Files\Forma\Forma\Binaries\Win64\Forma.exe"),
-            ]
-        } else if cfg!(target_os = "macos") {
-            vec![PathBuf::from(
-                "/Applications/Forma.app/Contents/MacOS/Forma",
-            )]
-        } else {
-            vec![PathBuf::from("/opt/forma/Forma")]
-        };
-        let cwd = env::current_dir()?.canonicalize()?;
-        known
-            .into_iter()
-            .find(|p| p.is_file() && p.canonicalize().is_ok_and(|full| !full.starts_with(&cwd)))
-            .context(
-                "No development client found. Run forma config set client <absolute-executable>",
-            )?
-    };
-    ensure!(raw.is_absolute(), "provide an absolute client path");
-    let path = raw.canonicalize().context("client executable missing")?;
-    ensure!(path.is_file(), "expected client executable");
-    let ext = path
-        .extension()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .to_ascii_lowercase();
-    #[cfg(windows)]
-    ensure!(ext == "exe", "expected Windows .exe");
-    #[cfg(unix)]
-    {
-        use std::{io::Read, os::unix::fs::PermissionsExt};
-        let mut header = [0u8; 4];
-        std::fs::File::open(&path)?
-            .read_exact(&mut header)
-            .context("invalid client executable")?;
-        let script = header.starts_with(b"#!");
-        let native = if cfg!(target_os = "macos") {
-            matches!(
-                u32::from_be_bytes(header),
-                0xfeedfacf | 0xcffaedfe | 0xcafebabe | 0xcafebabf
-            )
-        } else {
-            &header == b"\x7fELF"
-        };
-        ensure!(
-            native || script,
-            "client executable is for a different platform"
-        );
-        ensure!(
-            ext != "exe" && path.metadata()?.permissions().mode() & 0o111 != 0,
-            "expected native executable"
-        );
-    }
-    Ok(path)
-}
-
 fn launch(path: Option<PathBuf>, dry: bool, wait: bool) -> Result<()> {
     let remember = path.is_some() && !dry;
-    let exe = client(path)?;
+    let exe = client::manual(path)?;
     let dir = env::current_dir()?;
     let arg = format!(
         "-FormaExperience={}",
@@ -186,7 +125,7 @@ pub fn run(action: Action, offline: bool) -> Result<ExitCode> {
         Action::Config {
             action: Config::Set { path, .. },
         } => {
-            sdk::set_client(client(Some(path))?)?;
+            sdk::set_client(client::manual(Some(path))?)?;
             println!("Saved development client");
         }
         Action::Check { json } => return check::report(json, false),
@@ -206,11 +145,12 @@ pub fn run(action: Action, offline: bool) -> Result<ExitCode> {
             experience,
             client,
             once,
+            watch_only,
         } => {
             if let Some(path) = experience {
                 env::set_current_dir(path)?;
             }
-            watch::run(once, client)?;
+            watch::run(once, client, offline, watch_only)?;
         }
     }
     Ok(ExitCode::SUCCESS)

@@ -1,38 +1,56 @@
 //! Match Python's canonical stored ZIP byte-for-byte. Only read a bounded
 //! length from each local record. All paths and offsets come from this reader.
-use super::manifest::{Channel, MAX, Manifest, object};
+use super::manifest::{self, MAX, Manifest, object};
 use crate::cache::digest;
 use anyhow::{Context, Result, ensure};
 use std::collections::BTreeMap;
 
 pub type Files = BTreeMap<String, Vec<u8>>;
-fn names(channel: Channel) -> Vec<&'static str> {
-    let mut files = vec![
-        "README.md",
-        "VERSION",
-        "compatibility/runtime.json",
-        "lua/library/forma.lua",
-        "schemas/api.json",
-        "specs/api.md",
-        "specs/runtime.md",
-    ];
-    match channel {
-        Channel::Stable => files.extend([
-            "lua/examples/commands.lua",
-            "lua/examples/hello.lua",
-            "lua/examples/lifecycle.lua",
-        ]),
-        Channel::Candidate => files.extend([
-            "examples/catalog/client/main.lua",
-            "examples/catalog/package.toml",
-            "examples/experience/experience.toml",
-            "examples/shop/client/main.lua",
-            "examples/shop/package.toml",
-        ]),
-    }
-    files.sort_unstable();
-    files
-}
+pub const NAMES: [&str; 43] = [
+    "README.md",
+    "VERSION",
+    "compatibility/fingerprint.sha256",
+    "compatibility/runtime.json",
+    "conformance/cases.json",
+    "descriptors/bindings.json",
+    "descriptors/packs.json",
+    "descriptors/properties.json",
+    "descriptors/registry.json",
+    "descriptors/runtime.json",
+    "descriptors/semantics.json",
+    "descriptors/work-packages.json",
+    "examples/first-project/experience.toml",
+    "examples/first-project/packages/hello/client/main.lua",
+    "examples/first-project/packages/hello/package.toml",
+    "fixtures/boundaries.json",
+    "fixtures/consent.json",
+    "fixtures/ids.json",
+    "fixtures/path-map.json",
+    "fixtures/property-values.json",
+    "fixtures/reconciliation.json",
+    "fixtures/scenarios.json",
+    "handoffs/claude-code.md",
+    "handoffs/cli-integration.md",
+    "handoffs/foundation.md",
+    "handoffs/framework.md",
+    "handoffs/security.md",
+    "lua/forma_math.lua",
+    "lua/library/forma.lua",
+    "protocols/development/v1/README.md",
+    "protocols/development/v2/README.md",
+    "protocols/diagnostics.schema.json",
+    "protocols/message.schema.json",
+    "schemas/api.json",
+    "schemas/consent.schema.json",
+    "schemas/permissions.schema.json",
+    "schemas/security.schema.json",
+    "specs/api.md",
+    "specs/migration.md",
+    "specs/runtime.md",
+    "specs/simulation.md",
+    "webui/forma.d.ts",
+    "webui/methods.json",
+];
 pub fn unpack(m: &Manifest, data: &[u8]) -> Result<Files> {
     ensure!(
         data.len() as u64 == m.archive.size
@@ -43,12 +61,11 @@ pub fn unpack(m: &Manifest, data: &[u8]) -> Result<Files> {
     let mut files = Files::new();
     let mut offset = 0;
     let mut central = Vec::new();
-    for name in names(m.channel) {
+    for name in NAMES {
         let header = data.get(offset..offset + 30).context("truncated SDK ZIP")?;
         let len = u32::from_le_bytes(header[22..26].try_into()?) as usize;
         let max = match name {
             "VERSION" => 128,
-            "schemas/api.json" => 1 << 20,
             _ => 4 << 20,
         };
         ensure!((1..=max).contains(&len), "invalid SDK entry length");
@@ -91,30 +108,175 @@ pub fn unpack(m: &Manifest, data: &[u8]) -> Result<Files> {
         data[offset..] == central,
         "invalid SDK ZIP directory or trailing data"
     );
-    let candidate = m.channel == Channel::Candidate;
-    ensure!(
-        files["VERSION"] == format!("{}\n", m.contract_version).as_bytes(),
-        "invalid SDK VERSION"
-    );
-    let api = object(&files["schemas/api.json"])?;
-    ensure!(
-        if candidate {
-            api["status"] == "candidate"
-        } else {
-            api.get("status").is_none()
-        },
-        "SDK API channel mismatch"
-    );
-    let envs = if candidate {
-        vec!["standalone"]
-    } else {
-        vec!["shared", "client"]
-    };
-    ensure!(
-        object(&files["compatibility/runtime.json"])?
-            == serde_json::json!({"version":m.contract_version,"release":m.version,"channel":m.channel,"runtime":m.compatibility.runtime,"lua":"5.4","environments":envs}),
-        "SDK runtime metadata mismatch"
-    );
-    // Sdk::load checks API version, function names and annotations before activation.
+    verify_contract(
+        |n| Ok(files.get(n).context("missing SDK descriptor")?.clone()),
+        false,
+    )?;
     Ok(files)
+}
+
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::path::Path;
+
+// Distribution names and corresponding source paths in the 01 producer.
+const PUBLIC: [(&str, &str, &str); 13] = [
+    ("api", "schemas/api.json", "schemas/api.json"),
+    (
+        "bindings",
+        "descriptors/bindings.json",
+        "contract/v1/generated/bindings.json",
+    ),
+    (
+        "properties",
+        "descriptors/properties.json",
+        "contract/v1/generated/properties.json",
+    ),
+    (
+        "runtime",
+        "descriptors/runtime.json",
+        "contract/v1/generated/runtime.json",
+    ),
+    (
+        "registry",
+        "descriptors/registry.json",
+        "contract/v1/generated/registry.json",
+    ),
+    (
+        "packs",
+        "descriptors/packs.json",
+        "contract/v1/handoffs/official-packs-interfaces.json",
+    ),
+    (
+        "bridge",
+        "webui/methods.json",
+        "contract/v1/bridge/methods.json",
+    ),
+    (
+        "security",
+        "schemas/security.schema.json",
+        "schemas/security.schema.json",
+    ),
+    (
+        "permissions",
+        "schemas/permissions.schema.json",
+        "schemas/permissions.schema.json",
+    ),
+    (
+        "consent",
+        "schemas/consent.schema.json",
+        "schemas/consent.schema.json",
+    ),
+    (
+        "development",
+        "protocols/message.schema.json",
+        "protocols/development/v1/message.schema.json",
+    ),
+    (
+        "diagnostics",
+        "protocols/diagnostics.schema.json",
+        "protocols/development/v1/diagnostics.schema.json",
+    ),
+    (
+        "semantics",
+        "descriptors/semantics.json",
+        "contract/v1/semantics.json",
+    ),
+];
+fn normalize(v: &mut Value) {
+    match v {
+        Value::Array(a) => a.iter_mut().for_each(normalize),
+        Value::Object(map) => {
+            map.retain(|k, v| {
+                !(matches!(
+                    k.as_str(),
+                    "evidence"
+                        | "nativeStatus"
+                        | "mismatch"
+                        | "tests"
+                        | "acceptance"
+                        | "rejection"
+                        | "example"
+                        | "positiveTest"
+                        | "negativeTest"
+                        | "instructions"
+                        | "consumerCall"
+                        | "exampleConsumer"
+                ) || k == "policy" && v.as_str().is_some_and(|s| s.starts_with("../handoffs/")))
+            });
+            map.values_mut().for_each(normalize);
+        }
+        _ => {}
+    }
+}
+pub fn verify_contract(read: impl Fn(&str) -> Result<Vec<u8>>, source: bool) -> Result<()> {
+    let mut docs = BTreeMap::new();
+    for (key, dist, src) in PUBLIC {
+        let mut v = object(&read(if source { src } else { dist })?)?;
+        if source && key == "bindings" {
+            v["types"] = Value::from("../schemas/api.json");
+        }
+        normalize(&mut v);
+        docs.insert(key, v);
+    }
+    let hash = digest(&serde_json::to_vec(&docs)?);
+    ensure!(
+        hash == manifest::FINGERPRINT,
+        "Framework descriptor fingerprint mismatch ({hash})"
+    );
+    ensure!(
+        read("compatibility/fingerprint.sha256")? == format!("{hash}\n").as_bytes(),
+        "wrong SDK fingerprint file"
+    );
+    let envs = serde_json::json!(["standalone", "client", "server"]);
+    ensure!(
+        docs["api"]["environments"] == envs
+            && object(&read("compatibility/runtime.json")?)?
+                == serde_json::json!({"version":"1.0.0","runtime":"^1.0.0","lua":"5.4","environments":envs,"fingerprint":hash}),
+        "Framework runtime metadata mismatch"
+    );
+    Ok(())
+}
+pub fn file(root: &Path, n: &str) -> Result<Vec<u8>> {
+    let mut path = root.to_path_buf();
+    for segment in n.split('/') {
+        path.push(segment);
+        ensure!(super::store::safe(&path)?, "missing SDK {n}");
+    }
+    crate::signing::read(&path, 4 << 20)
+}
+pub fn verify_tree(root: &Path) -> Result<()> {
+    // SHA256(concat(raw SHA256 of each sorted 01 ZIP payload)). This
+    // independent pin covers even the files outside the contract fingerprint.
+    for entry in walkdir::WalkDir::new(root).follow_root_links(false) {
+        let entry = entry?;
+        let path = entry.path();
+        ensure!(super::store::safe(path)?, "missing SDK entry");
+        let relative = path
+            .strip_prefix(root)?
+            .to_str()
+            .context("invalid SDK path")?
+            .replace(std::path::MAIN_SEPARATOR, "/");
+        if entry.file_type().is_dir() {
+            ensure!(
+                relative.is_empty() || NAMES.iter().any(|n| n.starts_with(&format!("{relative}/"))),
+                "unexpected SDK directory"
+            );
+        } else {
+            ensure!(
+                entry.file_type().is_file() && NAMES.contains(&relative.as_str()),
+                "unexpected SDK file"
+            );
+        }
+    }
+    let mut h = Sha256::new();
+    for n in NAMES {
+        h.update(Sha256::digest(file(root, n)?));
+    }
+    ensure!(
+        format!("{:x}", h.finalize())
+            == "3d8ebfd9f2b44a2ff686706ff44af66df81c072f037ee64eb327d85cb65861f4",
+        "SDK contents differ from the reviewed 01 archive"
+    );
+    Ok(())
 }

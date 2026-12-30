@@ -1,84 +1,47 @@
-# Developing with Forma
+# Developing with Forma Framework 1.0.0
 
-Start with [Start a game](../README.md#start-a-game). This guide covers alternate setups and recovery. End users only need the CLI binary, network access for the initial SDK download and a compatible Development client to play. SDK installation and editor use work without the game.
+Follow [Start a game](../README.md#start-a-game) with a fresh copy of the engineering kit. Use a new absolute `FORMA_DATA_DIR` to isolate a test profile. Keep the kit in place for as long as its local SDK is registered.
 
-## SDK commands
+## SDK resolution
 
-| Command | Behaviour |
+`forma new my-game` and live `forma dev` resolve the installed SDK, then the portable `sdk/1.0.0` folder beside the CLI, then verified cache or signed GitHub assets. Use `--offline` to prohibit downloads. The engineering kit contains the 43 reviewed files from FormaGame/sdk commit `0b2f3c309419ea5ead47d8eec51a27ebf7aeb620`. It registers as local. Public fixture signatures cannot authorize a production install.
+
+| Command | Purpose |
 | --- | --- |
-| `forma sdk install` | Discover the highest compatible stable SDK, verify it and select it. |
-| `forma sdk install --version 0.1.2` | Require that release exactly. |
-| `forma sdk install --runtime 0.1.0` | Check a specific runtime target. |
-| `forma sdk install --channel candidate` | Opt into the newest supported release candidate. Add `--version 0.2.0-rc.1` for an exact RC. |
-| `forma sdk install --offline` | Use only the previously authenticated cache. Exact versions and channel filters still apply. |
-| `forma sdk list` | Show installed versions. A star marks the default. |
-| `forma sdk list --available` | List published releases for the stable channel. Add `--channel candidate` for previews. Discovery alone does not authenticate artifacts. |
-| `forma sdk info` | Verify and describe the active SDK. |
-| `forma sdk use 0.1.2` | Change the user default. |
-| `forma sdk update` | Select the newest compatible stable release. Older installations remain available. |
-| `forma sdk remove 0.1.2` | Remove a managed copy, retaining the verified cache. Removing the default clears the selection. |
-| `forma sdk repair` | Restore the active installation and refresh declarations. Optionally name an installed version. Use `--offline` to prohibit downloading. |
-| `forma sdk install --path ../forma-sdk` | Register a local checkout in place. It is unverified and must remain accessible. |
-| `forma sdk link` | Refresh the current project's editor files explicitly. |
+| `forma sdk install` | Select Framework 1.0.0 manually |
+| `forma sdk install --path /absolute/sdk` | Register a reviewed checkout or verified extraction without copying it |
+| `forma sdk list --available` | Discover matching GitHub releases |
+| `forma sdk info --json` | Verify the current selection and show provenance |
+| `forma sdk link` | Refresh managed LuaLS and TypeScript files |
+| `forma sdk repair --offline` | Repair a managed SDK from verified cache or refresh local editor files |
+| `forma sdk remove 1.0.0` | Remove a managed installation or forget a local path |
 
-Use `--json` on SDK commands for schema 1 output and `--verbose` for detailed failures. SDK commands do not prompt. `forma new my-game` offers installation in an interactive terminal when no compatible SDK is selected. Use `--non-interactive` to fail immediately with setup instructions. For automated setup install the SDK first.
+The production installer requires the pinned release commit, Ed25519 signature over the original manifest, compatible CLI and runtime ranges, checksum file, archive digest, canonical ZIP layout and normalized contract fingerprint. No production release is assumed available. SDK operations serialize within the profile. The activation journal is recovered on next open. Back up edited declarations before repair.
 
-### Choosing a contract
+## Existing projects
 
-Release 0.1.2 contains API 0.1.0 for Lua 5.4. The release determines the installation name. The API version determines the declarations and target runtime. The CLI checks both signed caret requirements against its build version and target runtime. A matching target does not prove that a native client is installed or compatible.
+Keep a backup of your original project, installation and lock. Create a new starter in a separate directory. Port scripts using the SDK migration guide, review capability declarations and update resource runtime requirements to `^1.0.0` only after porting. Replace an old `.forma-sdk-version` in the copy with `1.0.0` or remove the pin there. Rebind local packages with `forma add`, run `forma install --offline`, then `forma sdk link`, `forma check` and `forma install --frozen`. Review the resulting lock before launch.
 
-The stable target is 0.1.0. The candidate target is standalone 0.2.0 with native verification pending. An exact RC also counts as explicit opt-in. Installing an RC leaves a selected stable SDK active. Use `forma sdk use 0.2.0-rc.1` to switch explicitly. The ready-to-run starter requires a stable SDK.
+For a standalone resource run `forma new inventory --namespace example`. Other templates include `command`, `lifecycle`, `bundle` and `experience`. Install a LuaLS extension to use the linked declarations. Syntax checks use Lua 5.4 without running project code.
 
-A project can pin an exact release with a plain version on one line in `.forma-sdk-version` beside its manifest. The pin takes precedence over the default for this project. Run `forma sdk install` there for a stable pin. For a preview, install and select the RC outside the project first. Update the pin deliberately. Unpinned projects follow the user default.
+## Local checks
 
-### Verification and storage
+`forma doctor --json` reports storage, SDK, fingerprint, editor, client and project checks. A client warning blocks native acceptance even when offline checks succeed. `forma dev --once` refreshes files without launching. Adding `--client` to that command exercises one launch and stop. `forma run --dry-run` shows an ordinary launch without an IPC endpoint.
 
-Discovery reads the paginated [SDK releases](https://github.com/FormaGame/sdk/releases) API without credentials. The CLI uses uploaded assets only. It verifies Ed25519 over the original manifest bytes with the compiled SDK public key, checks the tag commit, validates the signed ZIP size and SHA-256, checks the three checksum lines and validates the canonical stored ZIP and file contents before activation. Integrity or transport failures stop resolution. Automatic selection may skip an authenticated incompatible release. Cached installs recheck signatures, receipts, checksums and contents without contacting GitHub. Offline clients need a CLI update for new revocations.
+## Reproduce the SDK tests
 
-The user data directory is `%LOCALAPPDATA%\Forma` on Windows, `~/Library/Application Support/Forma` on macOS and `$XDG_DATA_HOME/forma` or `~/.local/share/forma` on Linux. Set `FORMA_DATA_DIR` to an absolute path for an isolated profile.
-
-```text
-sdks.json                         default, paths, client and signed release receipts
-sdk.guard                         process lock
-sdk-cache/stable/0.1.2/           manifest.json, manifest.sig, checksums.sha256 and ZIP
-sdks/stable/0.1.2/                verified files
-sdks/candidate/0.2.0-rc.1/        separate opt-in installation
-```
-
-Existing path registrations and selections remain local. The registry gains metadata when the CLI next saves it. Removal forgets a local registration without deleting its checkout. If a local version blocks an official install, unregister that local version first. Official identities stay reserved by receipts after removal. Never edit managed SDK files in place.
-
-## Projects and editor support
+Use a clean checkout at the exact SDK revision above, with Node and Python available. Run the following from the CLI checkout with SDK set to the absolute producer path. The verification destination must be new.
 
 ```sh
-forma new hello --namespace demo --template command
-forma new playground --template experience
-cd playground
-forma add ../hello
-forma check
-forma dev
+(cd "$SDK" && python3 scripts/package.py --check &&
+ python3 scripts/package.py --verify dist/internal/1.0.0 --fixture \
+   --public-key "$(cat distribution/fixtures/public.key)" --extract dist/extracted)
+export FORMA_SDK_FIXTURES="$SDK/dist/internal/1.0.0"
+export FORMA_SDK_EXTRACTED="$SDK/dist/extracted"
+cargo fmt --check
+cargo clippy --locked --all-targets --all-features -- -D warnings
+cargo test --locked --all-targets --all-features
+cargo build --locked --release --bin forma
 ```
 
-Explicit templates remain available for resource, command, lifecycle, bundle and empty experience projects. Package templates require a namespace. `--type` and its alias `--kind` accept resource or bundle. The default starter keeps source under `packages/hello`, records its path in `experience.toml` and installs a verified copy under `resources/demo.hello`. Commit the source, manifest and lockfile. Keep generated installation output ignored.
-
-Install a LuaLS extension in your editor for autocomplete. The CLI merges Lua 5.4 and a relative library entry into valid `.luarc.json` settings. It copies declarations into `.forma/forma.lua` with an ownership checksum. Both dot paths are excluded from resource archives. Malformed or commented JSON is preserved with a warning. Back up edited or unrecognized declarations before moving them aside. Run `forma sdk repair` to regenerate missing files.
-
-## Client and watch mode
-
-The CLI checks an explicit `--client`, the saved user path, `FORMA_CLIENT`, then system locations. Paths must be absolute. A successful explicit launch remembers the executable. To set it without launching, use `forma config set client "D:\Forma\Forma.exe"`. System probes cover `C:\Program Files\Forma\Forma.exe` and its `Forma\Binaries\Win64\Forma.exe` alternative, `/Applications/Forma.app/Contents/MacOS/Forma` and `/opt/forma/Forma`. These probes are conveniences. Native support depends on the actual build. The CLI does not search projects for clients.
-
-Use `forma run --dry-run` to inspect the resolved path and single argument. `forma run` waits for the client without refreshing packages. Both run and dev accept `--experience PATH`. Dev launches once and watches local directory sources. `forma dev --once` refreshes without launching unless passed an explicit client. Legacy projects without an SDK or configured client can still watch files.
-
-The watcher polls sizes and modification times every 300 ms, waits 250 ms for stability and validates changes before updating files and checksums together. Lua is compiled as text for syntax checking and never invoked. An optional absolute `FORMA_LUAC` can select a trusted external 5.4 compiler. Changes preserving both size and modification time may require `forma dev --once`. Stop with Ctrl+C. After graph or version changes, re-add the updated source, install and restart. In-game reload remains manual with `/dev resources reload demo.hello`.
-
-## Diagnostics and recovery
-
-- `forma doctor` checks local SDK integrity, editor configuration, client setup, manifest and installation. `forma check` adds Lua syntax checks and heuristic API warnings. Both support `--json`. Inspect warnings even when the command succeeds.
-- If GitHub is unavailable or rate-limited, retry later or use a verified offline cache. For signature or provenance errors, confirm the CLI build and contact the SDK maintainers. Never substitute source ZIPs or change trust settings.
-- Close applications holding SDK files, check disk space and data-directory permissions, then retry. The next SDK command recovers a pending `sdk-transaction.json`. Repair retains displaced damaged trees in sibling `.backup-*` directories. Back up damaged registries before restoring a known-good `sdks.json`.
-- For modified game resources inspect `forma repair --dry-run` before `forma repair`. Keep backups under `.forma/installation-*/old` until edits are reconciled. Restore a missing trusted lock or move unmanaged resources to a backup before reinstalling. A valid interrupted package journal is recovered by `forma install`. Private API replay requires a fresh destination.
-
-## Building and testing the CLI
-
-Use current stable Rust and a native C toolchain for the bundled Lua parser. Linux also needs pkg-config and libdbus-1-dev. Use `cargo build --release --locked --bin forma` and add the absolute `target/release` directory to PATH. The release workflow stamps the CLI version from the Git tag. Source builds use Cargo's package version.
-
-For distribution interoperability tests use a separate checkout of FormaGame/sdk at `baf5a9396688270790a3391b02180eacd46c8233`. With Python 3.9+, Node 20+ and Git, run `python3 scripts/release_fixtures.py --output dist/fixtures` there. Set `FORMA_SDK_FIXTURES` to that absolute output directory for `cargo test --locked --all-targets --all-features` in the CLI checkout. Only test code accepts the fixture key. To also exercise the real release in an isolated profile run `cargo test --locked --test onboarding clean_machine_live -- --ignored`. It expects the current compatible stable release to be 0.1.2 and uses a controlled executable instead of the game.
+The test suite uses local mock services. Without the two fixture variables the archive and onboarding tests skip their external inputs. CI compares all four SDK asset digests before running tests.

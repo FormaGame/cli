@@ -1,6 +1,11 @@
-use super::{check::Tools, launch};
+use super::{
+    check::Tools,
+    sdk,
+    session::{self, Peer, STOP},
+};
 use crate::local::development;
 use anyhow::{Result, ensure};
+use std::{collections::BTreeSet, path::Path, sync::atomic::Ordering};
 use std::{
     path::PathBuf,
     thread::sleep,
@@ -35,22 +40,89 @@ fn snapshot(dirs: &[PathBuf]) -> Result<Vec<(PathBuf, u64, SystemTime)>> {
     files.sort_unstable();
     Ok(files)
 }
-pub fn run(once: bool, client: Option<PathBuf>) -> Result<()> {
-    development::validate_manifest()?;
-    let sdk = super::sdk::current()?;
-    if let Some(s) = &sdk {
-        super::sdk::link(std::path::Path::new("."), s)?;
-    } else {
-        eprintln!("No SDK selected. Run forma sdk install for editor support.");
+fn guard() -> Result<std::fs::File> {
+    sdk::store::directory(Path::new(".forma"))?;
+    let path = Path::new(".forma/dev.guard");
+    sdk::store::safe(path)?;
+    let file = std::fs::File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    file.try_lock()
+        .map_err(|_| anyhow::anyhow!("forma dev already running for this experience"))?;
+    Ok(file)
+}
+// Native reload owns the reverse dependency closure. Never send a second
+// request for a dependent already covered by the same root.
+fn reload_root<'a>(
+    changed: &'a [String],
+    lock: &crate::resolver::Lock,
+) -> Result<(&'a str, Vec<String>)> {
+    for root in changed {
+        let mut affected = BTreeSet::from([root.as_str()]);
+        loop {
+            let before = affected.len();
+            for p in &lock.package {
+                if p.dependencies
+                    .iter()
+                    .any(|id| affected.contains(id.as_str()))
+                {
+                    affected.insert(&p.id);
+                }
+            }
+            if before == affected.len() {
+                break;
+            }
+        }
+        if changed.iter().all(|id| affected.contains(id.as_str())) {
+            let dependants = lock
+                .package
+                .iter()
+                .filter(|p| {
+                    p.kind == "resource" && p.id != *root && affected.contains(p.id.as_str())
+                })
+                .map(|p| p.id.clone())
+                .collect();
+            return Ok((root, dependants));
+        }
     }
-    if !std::path::Path::new("forma.lock").try_exists()?
-        || !std::path::Path::new("resources").try_exists()?
+    anyhow::bail!(
+        "independent changes require separate saves or a fresh launch. No atomic batch reload in IPC 2"
+    )
+}
+fn start(path: Option<PathBuf>) -> Result<Option<Peer>> {
+    let client = super::client::resolve(path)?;
+    #[cfg(windows)]
     {
+        let (lock, resources) = development::snapshot()?;
+        let mut peer = session::launch(&client.exe, client.ipc, client.extra)?;
+        peer.start(&lock, resources)?;
+        Ok(Some(peer))
+    }
+    #[cfg(not(windows))]
+    {
+        eprintln!("Native duplex launch unavailable on this platform. Manual reload only.");
+        super::launch(Some(client.exe), false, false)?;
+        Ok(None)
+    }
+}
+pub fn run(once: bool, client: Option<PathBuf>, offline: bool, watch_only: bool) -> Result<()> {
+    development::validate_manifest()?;
+    let _guard = guard()?;
+    ctrlc::set_handler(|| STOP.store(true, Ordering::Relaxed))?;
+    let sdk = if watch_only || (once && client.is_none()) {
+        sdk::current()?
+    } else {
+        Some(sdk::required(offline)?)
+    };
+    let tools = Tools::discover();
+    if !Path::new("forma.lock").try_exists()? || !Path::new("resources").try_exists()? {
         crate::local::apply(
             None,
             crate::local::Options {
                 offline: true,
-                locked: std::path::Path::new("forma.lock").try_exists()?,
+                locked: Path::new("forma.lock").try_exists()?,
                 ..Default::default()
             },
         )?;
@@ -59,80 +131,97 @@ pub fn run(once: bool, client: Option<PathBuf>) -> Result<()> {
     let dirs: Vec<_> = sources.values().cloned().collect();
     ensure!(
         !dirs.is_empty(),
-        "bind local directories with forma add ../resource first"
+        "bind a local directory with forma add first"
     );
-    let tools = Tools::discover();
-    let refresh = || -> Result<()> {
-        let ids = development::refresh(&sources, |p| {
-            if let Some(s) = &sdk {
-                s.check_runtime(p)?;
-            }
-            for msg in tools.validate(p)? {
-                eprintln!("{msg}")
-            }
-            Ok(())
-        })?;
-        for id in ids {
-            println!(
-                "Refreshed {id} on disk. In a compatible client use /dev resources reload {id}"
-            );
-        }
-        Ok(())
-    };
-    let mut seen = snapshot(&dirs)?;
-    refresh()?;
-    development::inspect(|p| {
-        if let Some(s) = &sdk {
-            s.check_runtime(p)?;
+    let validate = |p: &crate::archive::Project| -> Result<()> {
+        if let Some(sdk) = &sdk {
+            sdk.check_runtime(p)?;
         }
         for msg in tools.validate(p)? {
             eprintln!("{msg}");
         }
         Ok(())
-    })?;
-    ensure!(
-        !std::path::Path::new(".forma/dev.guard").is_symlink(),
-        "unsafe development guard"
-    );
-    let watch_guard = std::fs::File::options()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(".forma/dev.guard")?;
-    watch_guard
-        .try_lock()
-        .map_err(|_| anyhow::anyhow!("forma dev already running for this experience"))?;
-    if client.is_some()
-        || (!once
-            && (sdk.is_some()
-                || super::sdk::configured_client()?.is_some()
-                || std::env::var_os("FORMA_CLIENT").is_some()))
-    {
-        launch(client, false, false)?;
+    };
+    for p in &dirs {
+        validate(&crate::archive::Project::load(p)?)?;
     }
-    if once {
+    if let Some(sdk) = &sdk {
+        sdk::link(Path::new("."), sdk)?;
+    }
+    let mut seen = snapshot(&dirs)?;
+    development::refresh(&sources, validate, |_, _| Ok(()))?;
+    development::inspect(validate)?;
+    if once && client.is_none() {
         return Ok(());
     }
-    println!("Watching {} local sources", dirs.len());
-    loop {
-        sleep(Duration::from_millis(300));
-        let next = match snapshot(&dirs) {
-            Ok(s) => s,
-            Err(e) => {
-                eprintln!("Watch: {e}");
-                continue;
-            }
-        };
+    let mut peer = if watch_only { None } else { start(client)? };
+    if once {
+        if let Some(p) = peer.as_mut() {
+            p.stop()?;
+        }
+        return Ok(());
+    }
+    let mut expected = development::lock_digest()?;
+    println!("Watching {} editable sources", dirs.len());
+    while !STOP.load(Ordering::Relaxed) {
+        sleep(Duration::from_millis(75));
+        if let Some(p) = peer.as_mut() {
+            p.idle()?;
+        }
+        ensure!(
+            expected == development::lock_digest()?,
+            "forma.lock changed outside this session. Review it and restart forma dev"
+        );
+        let Ok(next) = snapshot(&dirs) else { continue };
         if next == seen {
             continue;
         }
-        sleep(Duration::from_millis(250));
+        sleep(Duration::from_millis(150));
         if snapshot(&dirs).ok().as_ref() != Some(&next) {
             continue;
         }
         seen = next;
-        if let Err(e) = refresh() {
-            eprintln!("Refresh failed: {e:#}");
+        let mut dependants = Vec::new();
+        let mut uncertain = false;
+        let result = development::refresh(&sources, validate, |changed, lock| {
+            let digest = development::lock_digest()?;
+            if let Some(p) = peer.as_mut() {
+                let (id, affected) = reload_root(changed, lock)?;
+                dependants = affected;
+                let pins = lock
+                    .package
+                    .iter()
+                    .filter(|p| p.kind == "resource" && changed.contains(&p.id))
+                    .map(|p| (p.id.clone(), p.checksum.clone()))
+                    .collect::<std::collections::BTreeMap<_, _>>();
+                ensure!(
+                    pins.len() == changed.len(),
+                    "bundle changes require a fresh launch"
+                );
+                uncertain = true;
+                p.reload(id, pins, &digest)?;
+                uncertain = false;
+            } else {
+                for id in changed {
+                    println!("Refreshed disk. In Forma use /dev resources reload {id}");
+                }
+            }
+            expected = digest;
+            Ok(())
+        });
+        if let Err(e) = result {
+            if uncertain && !e.is::<session::Rejected>() {
+                return Err(e);
+            }
+            eprintln!("Refresh rejected. {e}");
+        } else if let Some(p) = peer.as_mut() {
+            for id in dependants {
+                p.inspect(&id)?;
+            }
         }
     }
+    if let Some(p) = peer.as_mut() {
+        p.stop()?;
+    }
+    Ok(())
 }

@@ -1,4 +1,4 @@
-use super::manifest::{self, Channel, MAX};
+use super::manifest::{self, MAX};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use semver::Version;
 use serde::Deserialize;
@@ -249,11 +249,7 @@ pub fn commit(http: &dyn Transport, version: &str) -> Result<String> {
     let r = http.get(&format!("{API}/commits/v{version}"), MAX, false)?;
     Ok(serde_json::from_slice::<Commit>(&r.body)?.sha)
 }
-pub fn discover(
-    http: &dyn Transport,
-    channel: Channel,
-    exact: Option<&str>,
-) -> Result<BTreeMap<Version, Assets>> {
+pub fn discover(http: &dyn Transport, exact: Option<&str>) -> Result<BTreeMap<Version, Assets>> {
     let mut url = format!("{API}/releases?per_page=100");
     let mut found = BTreeMap::new();
     for _ in 0..100 {
@@ -268,16 +264,13 @@ pub fn discover(
             let Some(s) = r.tag_name.strip_prefix('v') else {
                 continue;
             };
-            let Ok((version, line)) = manifest::release(s) else {
+            let Ok(version) = manifest::release(s) else {
                 continue;
             };
-            if line != channel || exact.is_some_and(|v| v != s) {
+            if exact.is_some_and(|v| v != s) {
                 continue;
             }
-            ensure!(
-                r.prerelease == (channel == Channel::Candidate),
-                "incorrect prerelease flag for v{s}"
-            );
+            ensure!(!r.prerelease, "incorrect prerelease flag for v{s}");
             let archive = format!("forma-sdk-{s}.zip");
             let mut assets = BTreeMap::new();
             let mut ids = std::collections::HashSet::new();
@@ -380,7 +373,7 @@ mod tests {
             let body = if last {
                 json!([self.0])
             } else {
-                json!([{"draft":true,"tag_name":"v0.1.3","prerelease":false,"assets":[]}])
+                json!([{"draft":true,"tag_name":"v1.0.1","prerelease":false,"assets":[]}])
             };
             Ok(Response {
                 body: serde_json::to_vec(&body)?,
@@ -395,14 +388,14 @@ mod tests {
     #[test]
     fn pagination_and_release_metadata() {
         let mut p =
-            Pages(json!({"draft":false,"tag_name":"v0.1.2","prerelease":false,"assets":[]}));
-        let find = |p: &Pages| discover(p, Channel::Stable, None);
+            Pages(json!({"draft":false,"tag_name":"v1.0.0","prerelease":false,"assets":[]}));
+        let find = |p: &Pages| discover(p, None);
         assert!(find(&p).is_err());
         for (i, name) in [
             "manifest.json",
             "manifest.sig",
             "checksums.sha256",
-            "forma-sdk-0.1.2.zip",
+            "forma-sdk-1.0.0.zip",
         ]
         .iter()
         .enumerate()

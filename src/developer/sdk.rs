@@ -1,15 +1,15 @@
-mod archive;
+pub(super) mod archive;
 mod editor;
 mod github;
-mod manifest;
-mod store;
+pub(crate) mod manifest;
+pub(super) mod store;
 #[cfg(test)]
 mod tests;
 use crate::signing::read;
 use anyhow::{Context, Result, ensure};
 pub(super) use editor::link;
 use github::Github;
-use manifest::{Channel, Receipt, Trust};
+use manifest::{Receipt, Trust, VERSION};
 use serde_json::json;
 use std::{
     env,
@@ -30,13 +30,12 @@ pub struct Args {
 enum Action {
     /// Install an official signed SDK or register an explicit development checkout
     Install {
-        #[arg(long,conflicts_with_all=["channel","version","runtime","offline"])]
+        #[arg(long,conflicts_with_all=["version","runtime","offline"])]
         path: Option<PathBuf>,
-        #[arg(long)]
-        channel: Option<Channel>,
+
         #[arg(long)]
         version: Option<String>,
-        /// Target runtime version. Defaults to the supported contract for the channel
+        /// Target runtime version. Defaults to the Framework 1.0.0
         #[arg(long)]
         runtime: Option<semver::Version>,
     },
@@ -44,14 +43,12 @@ enum Action {
     List {
         #[arg(long, conflicts_with = "offline")]
         available: bool,
-        #[arg(long, requires = "available")]
-        channel: Option<Channel>,
     },
     /// Verify and describe the selected SDK
     Info,
-    /// Select an installed release (including explicitly installed candidates)
+    /// Select the installed Framework SDK
     Use { version: String },
-    /// Install the newest compatible stable release
+    /// Ensure the locked Framework SDK is installed
     Update,
     /// Remove a managed install or forget a local checkout, retaining cached releases
     Remove { version: String },
@@ -60,7 +57,7 @@ enum Action {
     /// Refresh editor declarations in the current project
     Link,
 }
-fn location() -> Result<PathBuf> {
+pub(super) fn location() -> Result<PathBuf> {
     let home = || {
         env::var_os("HOME")
             .map(PathBuf::from)
@@ -79,13 +76,15 @@ fn location() -> Result<PathBuf> {
             .join("forma")
     };
     ensure!(base.is_absolute(), "expected absolute SDK data directory");
-    Ok(base)
+    Ok(base.join("framework-1"))
 }
 pub(super) struct Sdk {
     pub version: String,
     pub api: serde_json::Value,
     receipt: Option<Receipt>,
     annotations: Vec<u8>,
+    webui: Vec<u8>,
+    pub root: PathBuf,
 }
 impl Sdk {
     fn load(path: &Path) -> Result<Self> {
@@ -93,9 +92,22 @@ impl Sdk {
             String::from_utf8(read(&path.join("VERSION"), 128).context("missing SDK VERSION")?)?
                 .trim()
                 .to_owned();
-        semver::Version::parse(&version)?;
+        manifest::release(&version)?;
+        let source = !store::safe(&path.join("descriptors"))?;
+        if !source {
+            archive::verify_tree(path)?;
+        }
+        archive::verify_contract(|n| archive::file(path, n), source)?;
+        let webui = archive::file(
+            path,
+            if source {
+                "contract/v1/generated/forma.d.ts"
+            } else {
+                "webui/forma.d.ts"
+            },
+        )?;
         let api: serde_json::Value =
-            manifest::object(&read(&path.join("schemas/api.json"), 1024 * 1024)?)?;
+            manifest::object(&read(&path.join("schemas/api.json"), 4 << 20)?)?;
         ensure!(
             api["version"] == version
                 && api["lua"] == "5.4"
@@ -118,14 +130,26 @@ impl Sdk {
             api,
             receipt: None,
             annotations,
+            webui,
+            root: path.to_owned(),
         })
     }
 
     pub fn check_runtime(&self, p: &crate::archive::Project) -> Result<()> {
-        if let Some(req) = &p.manifest().package.runtime {
+        let package = &p.manifest().package;
+        let approved = self.api["capabilities"]
+            .as_array()
+            .context("missing SDK capabilities")?;
+        for cap in &package.capabilities {
+            ensure!(
+                approved.iter().any(|v| v.as_str() == Some(cap)),
+                "unknown Framework capability {cap}. Review the SDK migration guide"
+            );
+        }
+        if let Some(req) = &package.runtime {
             ensure!(
                 semver::VersionReq::parse(req)?.matches(&semver::Version::parse(self.contract())?),
-                "project runtime incompatible with SDK. Select a compatible release with forma sdk use"
+                "project runtime {req} excludes Framework 1.0.0. Preserve the lock and migrate scripts, capabilities and the runtime range in a separate copy"
             );
         }
         Ok(())
@@ -134,32 +158,17 @@ impl Sdk {
         editor::linked(Path::new("."), self)
     }
     pub fn compatible(&self) -> bool {
-        self.receipt.is_some()
-            || semver::VersionReq::parse("^0.1")
-                .unwrap()
-                .matches(&semver::Version::parse(&self.version).unwrap())
+        self.version == VERSION
     }
     pub fn contract(&self) -> &str {
         self.api["version"].as_str().unwrap()
-    }
-    pub fn stable(&self) -> bool {
-        self.compatible()
-            && self
-                .receipt
-                .as_ref()
-                .is_none_or(|r| r.manifest.channel == Channel::Stable)
     }
     pub fn source(&self) -> &str {
         if self.receipt.is_some() {
             "official · signature and integrity verified"
         } else {
-            "local · unverified"
+            "local · fingerprint checked, no production signature"
         }
-    }
-    fn channel(&self) -> &str {
-        self.receipt
-            .as_ref()
-            .map_or("local", |r| r.manifest.channel.name())
     }
     fn runtime(&self) -> String {
         self.receipt
@@ -172,7 +181,7 @@ impl Sdk {
         json!({
             "release":self.version,
             "contract":self.contract(),
-            "channel":self.channel(),
+            "fingerprint":manifest::FINGERPRINT,
             "source":if official.is_some(){"official"}else{"local"},
             "verified":official.is_some(),
             "runtime":self.runtime(),
@@ -211,44 +220,78 @@ fn pin() -> Result<Option<String>> {
 pub(super) fn current() -> Result<Option<Sdk>> {
     let s = open()?;
     let pinned = pin()?;
-    if let Some(v) = &pinned
-        && manifest::release(v)?.1 == Channel::Candidate
-    {
-        ensure!(
-            s.config.selected.as_ref() == Some(v),
-            "explicitly select candidate with forma sdk use {v}"
-        );
-    }
     pinned
         .or_else(|| s.config.selected.clone())
         .map(|v| s.load(&v))
         .transpose()
 }
-fn selection(channel: Option<Channel>, version: Option<&str>) -> Result<Channel> {
-    let requested = version
-        .map(manifest::release)
-        .transpose()?
-        .map(|(_, ch)| ch);
-    let ch = channel.or(requested).unwrap_or_default();
-    ensure!(
-        requested.is_none_or(|r| r == ch),
-        "SDK release conflicts with requested channel"
-    );
-    Ok(ch)
+fn ensure_install(
+    s: &mut Store,
+    offline: bool,
+    target: Option<&semver::Version>,
+) -> Result<String> {
+    if let Some(t) = target {
+        ensure!(
+            semver::VersionReq::parse("^1.0.0")?.matches(t),
+            "incompatible target runtime {t}"
+        );
+    }
+    if s.config.installations.contains_key(VERSION) {
+        s.load(VERSION)?;
+        if s.config.selected.as_deref() != Some(VERSION) {
+            s.config.selected = Some(VERSION.into());
+            s.save()?;
+        } else {
+            s.refresh_editor()?;
+        }
+        return Ok(VERSION.into());
+    }
+    // Portable engineering kit: never use CWD or a project-supplied path.
+    let bundled = env::current_exe()?
+        .parent()
+        .context("missing CLI parent")?
+        .join("sdk/1.0.0");
+    if store::safe(&bundled)? {
+        archive::verify_tree(&bundled)?;
+        register(s, bundled)
+    } else {
+        let cached = s.config.official.contains_key(VERSION);
+        s.install(
+            &Github::default(),
+            Selection {
+                exact: Some(VERSION),
+                target,
+                offline: offline || cached,
+                repair: false,
+            },
+        )
+    }
 }
-pub(super) fn install_stable(offline: bool) -> Result<Sdk> {
+fn register(s: &mut Store, path: PathBuf) -> Result<String> {
+    let path = path.canonicalize()?;
+    ensure!(
+        !path.starts_with(s.root.canonicalize()?.join("sdks")),
+        "cannot register managed SDK as local"
+    );
+    let sdk = Sdk::load(&path)?;
+    let v = sdk.version;
+    ensure!(
+        !s.config.official.contains_key(&v)
+            && s.config.installations.get(&v).is_none_or(|p| p == &path),
+        "Framework SDK already installed elsewhere. Use a fresh FORMA_DATA_DIR"
+    );
+    s.config.installations.insert(v.clone(), path);
+    s.config.selected = Some(v.clone());
+    s.save()?;
+    Ok(v)
+}
+pub(super) fn required(offline: bool) -> Result<Sdk> {
+    pin()?;
     let mut s = open()?;
-    let v = s.install(
-        &Github::default(),
-        Selection {
-            channel: Channel::Stable,
-            exact: None,
-            target: None,
-            offline,
-            repair: false,
-        },
-    )?;
-    s.load(&v)
+    if !s.config.installations.contains_key(VERSION) {
+        ensure_install(&mut s, offline, None)?;
+    }
+    s.load(VERSION)
 }
 pub fn run(args: Args, offline: bool) -> Result<()> {
     let result = execute(args.action, offline, args.json);
@@ -289,66 +332,20 @@ fn execute(action: Action, offline: bool, json: bool) -> Result<()> {
         Action::Install {
             path: Some(path), ..
         } => {
-            let path = path.canonicalize()?;
-            ensure!(
-                !path.starts_with(s.root.canonicalize()?.join("sdks")),
-                "cannot register a managed SDK as local"
-            );
-            let sdk = Sdk::load(&path)?;
-            let v = sdk.version.clone();
-            ensure!(
-                !s.config.official.contains_key(&v)
-                    && s.config.installations.get(&v).is_none_or(|p| p == &path),
-                "SDK identity already occupied. Use a distinct local VERSION or remove the local registration first"
-            );
-            s.config.installations.insert(v.clone(), path);
-            s.config.selected = Some(v.clone());
-            s.save()?;
-            show = Some(v);
+            show = Some(register(&mut s, path)?);
         }
         Action::Install {
             path: None,
-            channel,
             version,
             runtime,
         } => {
-            let project_pin = pin()?;
-            ensure!(
-                version.is_none() || project_pin.is_none() || project_pin == version,
-                "release conflicts with .forma-sdk-version. Install outside the project"
-            );
-            let exact = version.as_deref().or(project_pin.as_deref());
-            let ch = selection(channel, exact)?;
-            ensure!(
-                ch == Channel::Stable || channel.is_some() || version.is_some(),
-                "candidate project requires explicit --channel candidate"
-            );
-            show = Some(s.install(
-                &http,
-                Selection {
-                    channel: ch,
-                    exact,
-                    target: runtime.as_ref(),
-                    offline,
-                    repair: false,
-                },
-            )?);
+            if let Some(v) = version {
+                manifest::release(&v)?;
+            }
+            show = Some(ensure_install(&mut s, offline, runtime.as_ref())?);
         }
         Action::Update => {
-            ensure!(
-                pin()?.is_none(),
-                "project pins an SDK. Update outside this project"
-            );
-            show = Some(s.install(
-                &http,
-                Selection {
-                    channel: Channel::Stable,
-                    exact: None,
-                    target: None,
-                    offline,
-                    repair: false,
-                },
-            )?);
+            show = Some(ensure_install(&mut s, offline, None)?);
         }
         Action::Repair { version } => {
             let v = version
@@ -356,12 +353,10 @@ fn execute(action: Action, offline: bool, json: bool) -> Result<()> {
                 .or_else(|| s.config.selected.clone())
                 .context("run forma sdk install")?;
             ensure!(s.config.installations.contains_key(&v), "SDK not installed");
-            if let Some(r) = s.config.official.get(&v) {
-                let channel = r.manifest.channel;
+            if s.config.official.contains_key(&v) {
                 s.install(
                     &http,
                     Selection {
-                        channel,
                         exact: Some(&v),
                         target: None,
                         offline,
@@ -373,13 +368,10 @@ fn execute(action: Action, offline: bool, json: bool) -> Result<()> {
             }
             show = Some(v);
         }
-        Action::List { available, channel } => {
+        Action::List { available } => {
             let mut entries = vec![];
             if available {
-                for (v, _) in github::discover(&http, channel.unwrap_or_default(), None)?
-                    .into_iter()
-                    .rev()
-                {
+                for (v, _) in github::discover(&http, None)?.into_iter().rev() {
                     lines.push(format!("Published SDK {v}"));
                     entries.push(json!({"release":v.to_string()}));
                 }
@@ -434,9 +426,9 @@ fn execute(action: Action, offline: bool, json: bool) -> Result<()> {
         output["sdk"] = sdk.info();
         lines.push(format!(
             "Forma SDK {v} · Contract {} · Lua 5.4\n{} · {} · runtime target {} (native availability unverified)",
-            sdk.contract(), sdk.channel(), sdk.source(), sdk.runtime()
+            sdk.contract(), manifest::FINGERPRINT, sdk.source(), sdk.runtime()
         ));
-        if refresh && s.editor.is_none() && sdk.stable() {
+        if refresh && s.editor.is_none() && sdk.compatible() {
             lines.push("Get started with forma new my-game".into());
         }
     }

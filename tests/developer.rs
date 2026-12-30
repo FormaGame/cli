@@ -93,46 +93,20 @@ fn template_archives_and_conflicts() {
     );
 }
 #[test]
-fn sdk_registration_selection_and_manual_editor_config() {
+fn legacy_registration_and_project_are_preserved() {
     let l = Lab::new();
-    for v in ["0.1.0", "0.1.1"] {
-        l.write(&format!("{v}/VERSION"), v);
-        l.write(
-            &format!("{v}/schemas/api.json"),
-            serde_json::json!({"version":v,"lua":"5.4","namespaces":{"Log":[{"name":"Info"}],"Commands":[{"name":"Register"}],"Resources":[{"name":"GetCurrent"}]}}).to_string(),
-        );
-        l.write(
-            &format!("{v}/lua/library/forma.lua"),
-            format!("---@meta\n-- {v}"),
-        );
-        l.run(".", &["sdk", "install", "--path", v], true);
-    }
-    l.run(".", &["sdk", "use", "0.1.0"], true);
-    l.world();
-    assert!(l.read("hello/.forma/forma.lua").contains("0.1.0"));
-    l.write("hello/client/main.lua", "Forma.Log.Unknown('test')");
-    assert!(
-        l.run("hello", &["check"], true)
-            .contains("unknown Forma.Log.Unknown")
-            && l.run("hello", &["check", "--json"], true)
-                .contains("unknown Forma API references")
+    l.write("legacy/VERSION", "0.1.0");
+    l.write(
+        "data/sdks.json",
+        r#"{"selected":"0.1.0","installations":{}}"#,
     );
+    let before = l.read("data/sdks.json");
     assert!(
-        l.run("hello", &["doctor"], true)
-            .contains("declarations match")
+        l.run(".", &["sdk", "install", "--path", "legacy"], false)
+            .contains("Migrate")
     );
-    l.run(".", &["sdk", "use", "0.1.1"], true);
-    assert!(
-        l.run("hello", &["doctor"], true)
-            .contains("missing or stale")
-    );
-    l.write("hello/.luarc.json", "custom");
-    l.run("hello", &["sdk", "link"], true);
-    assert_eq!(l.read("hello/.luarc.json"), "custom");
-    assert!(l.read("hello/.forma/forma.lua").contains("0.1.1"));
-    l.run(".", &["sdk", "remove", "0.1.1"], true);
-    assert!(l.root().join("0.1.1/VERSION").exists());
-    l.run(".", &["sdk", "info"], false);
+    assert_eq!(l.read("data/sdks.json"), before);
+    assert_eq!(l.read("legacy/VERSION"), "0.1.0");
 }
 #[test]
 fn json_reports_installation_damage_without_secrets() {
@@ -344,13 +318,18 @@ fn watcher_refreshes_only_valid_edits() {
     let original = l.read("world/forma.lock");
     let mut process = l
         .cmd("world")
-        .arg("dev")
+        .args(["dev", "--watch-only"])
         .stdout(Stdio::null())
         .spawn()
         .unwrap();
     let result = {
         sleep(Duration::from_millis(500));
-        l.write("hello/client/main.lua", "-- refreshed");
+        l.write("hello/client/tmp.lua.tmp", "-- refreshed");
+        fs::rename(
+            l.root().join("hello/client/tmp.lua.tmp"),
+            l.root().join("hello/client/main.lua"),
+        )
+        .unwrap();
         for _ in 0..50 {
             sleep(Duration::from_millis(100));
             if l.read(installed) == "-- refreshed" {

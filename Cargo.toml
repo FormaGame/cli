@@ -1,11 +1,11 @@
 [package]
 name = "forma"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 description = "Forma command-line tools for package development, installation and publishing"
 repository = "https://github.com/FormaGame/cli"
 publish = false
-include = ["/src/**/*.rs", "/Cargo.toml", "/Cargo.lock", "/README.md"]
+include = ["/src/**/*.rs", "/src/developer/session/*.json", "/Cargo.toml", "/Cargo.lock", "/README.md"]
 
 [dependencies]
 anyhow = "1"
@@ -29,3 +29,13 @@ oauth2 = { version = "5", default-features = false }
 ring = "0.17"
 crc32fast = "1"
 mlua = { version = "0.11", features = ["lua54", "vendored"] }
+ctrlc = "3.5.4"
+regex = "1.13.2"
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading", "Win32_System_Pipes", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Memory", "Win32_System_Environment", "Win32_System_Console"] }
+
+[[test]]
+name = "windows_pipe"
+path = "tests/windows_pipe.rs"
+harness = false

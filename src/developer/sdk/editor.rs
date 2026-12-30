@@ -57,7 +57,8 @@ fn settings(root: &Path) -> Result<Option<Vec<u8>>> {
     Ok(Some(out))
 }
 pub fn linked(root: &Path, sdk: &Sdk) -> bool {
-    safe(&root.join(".forma")).unwrap_or(false)
+    read(&root.join(".forma/forma.d.ts"), 4 << 20).is_ok_and(|b| b == sdk.webui)
+        && safe(&root.join(".forma")).unwrap_or(false)
         && safe(&root.join(LIB)).unwrap_or(false)
         && read(&root.join(LIB), 4 << 20).is_ok_and(|b| b == sdk.annotations)
         && matches!(settings(root), Ok(None))
@@ -75,6 +76,15 @@ pub fn link(root: &Path, sdk: &Sdk) -> Result<()> {
         ensure!(
             existing == sdk.annotations || managed.as_deref() == Some(digest(&existing).as_bytes()),
             "unrecognized or edited .forma/forma.lua. Back it up and move it before running forma sdk repair"
+        );
+    }
+    let web = dir.join("forma.d.ts");
+    if !safe(&web)? {
+        atomic(&web, &sdk.webui)?;
+    } else {
+        ensure!(
+            read(&web, 4 << 20)? == sdk.webui,
+            "back up edited .forma/forma.d.ts before linking"
         );
     }
     let config = settings(root);

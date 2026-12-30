@@ -23,18 +23,58 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: FormaGame/sdk
-          ref: baf5a9396688270790a3391b02180eacd46c8233
+          ref: 0b2f3c309419ea5ead47d8eec51a27ebf7aeb620
           path: .sdk-producer
           persist-credentials: false
       - name: Generate SDK distribution fixtures
         working-directory: .sdk-producer
         shell: python {0}
         run: |
-          import subprocess, sys
-          subprocess.run([sys.executable, "scripts/release_fixtures.py", "--output", "dist/fixtures"], check=True)
+          import hashlib, pathlib, subprocess, sys
+          run = lambda *args: subprocess.run([sys.executable, "scripts/package.py", *args], check=True)
+          run("--check")
+          assets = pathlib.Path("dist/internal/1.0.0")
+          pins = {'manifest.sig': '6d1eb9538a88ddb6177beceb826cab5126c0bba46c2d4e8b14820e5f3fcf6f34', 'forma-sdk-1.0.0.zip': '43e2aec6b620ead218c827b954d1d695e4b3fb516c205afa5dcd6514d3eaa035', 'checksums.sha256': '15e6c191a7b274cad121cac5d77b767d622f344b0f83c6cf02e1758512c5cbba', 'manifest.json': '891985d385a7b5b8bed89f1673aa4d2ed8bfcdbef266bced75b6c26b0c01da0d'}
+          if {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in assets.iterdir()} != pins:
+              sys.exit("SDK differs from reviewed 01 receipt")
+          run("--verify", str(assets), "--fixture", "--public-key", pathlib.Path("distribution/fixtures/public.key").read_text().strip(), "--extract", "dist/extracted")
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - run: cargo test --locked --all-targets --all-features
         env:
-          FORMA_SDK_FIXTURES: ${{ github.workspace }}/.sdk-producer/dist/fixtures
+          FORMA_SDK_FIXTURES: ${{ github.workspace }}/.sdk-producer/dist/internal/1.0.0
+          FORMA_SDK_EXTRACTED: ${{ github.workspace }}/.sdk-producer/dist/extracted
       - run: cargo build --release --locked --bin forma
+      - name: Exercise the inherited pipe as an unelevated Windows user
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $suite = cargo test --locked --test windows_pipe --no-run --message-format=json |
+            ForEach-Object { ConvertFrom-Json $_ } |
+            Where-Object { $_.target.name -eq 'windows_pipe' -and $_.executable }
+          if (!$suite.executable) { throw 'Missing Windows test harness' }
+          $user = "forma" + [guid]::NewGuid().ToString('N').Substring(0,10)
+          $secret = ConvertTo-SecureString ([guid]::NewGuid().ToString('N') + 'aA1!') -AsPlainText -Force
+          $account = New-LocalUser -Name $user -Password $secret
+          try {
+            Add-LocalGroupMember -SID 'S-1-5-32-545' -Member $account
+            $cred = [pscredential]::new("$env:COMPUTERNAME\$user", $secret)
+            $env:FORMA_SDK_EXTRACTED = "$pwd\.sdk-producer\dist\extracted"
+            $proc = Start-Process -FilePath $suite.executable -ArgumentList "--required `"$env:FORMA_SDK_EXTRACTED`"" -Credential $cred -LoadUserProfile -WorkingDirectory $pwd -Wait -PassThru
+            if ($proc.ExitCode -ne 0) { throw "IPC test failed with $($proc.ExitCode)" }
+          } finally {
+            Remove-LocalUser -SID $account.SID
+          }
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -Type Directory -Path dist/kit/sdk
+          Copy-Item target/release/forma.exe dist/kit/
+          Copy-Item -Recurse .sdk-producer/dist/extracted dist/kit/sdk/1.0.0
+      - if: runner.os == 'Windows'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: forma-framework-1.0.0-win64-internal
+          path: dist/kit/
+          if-no-files-found: error

@@ -193,6 +193,7 @@ pub(super) fn binding_matches(exp: &Experience, pin: &Pin) -> Result<bool> {
 pub(crate) fn refresh(
     expected: &BTreeMap<String, PathBuf>,
     mut validate: impl FnMut(&Project) -> Result<()>,
+    confirm: impl FnOnce(&[String], &Lock) -> Result<()>,
 ) -> Result<Vec<String>> {
     let _guard = transaction::begin()?;
     let dirs = sources()?;
@@ -239,7 +240,27 @@ pub(crate) fn refresh(
         let text = toml::to_string_pretty(&lock)?;
         ensure!(text.len() as u64 <= LOCK_LIMIT, "lockfile exceeds 16 MiB");
         tx.write(LOCK, &text)?;
-        tx.commit()?;
+        tx.confirm(false, || confirm(&changed, &lock))?;
     }
     Ok(changed)
+}
+
+#[cfg(windows)]
+pub(crate) fn snapshot() -> Result<(String, BTreeMap<String, String>)> {
+    let _guard = transaction::begin()?;
+    let lock = read_lock()?;
+    let mut resources = BTreeMap::new();
+    for pin in lock.package {
+        if pin.kind == "resource" {
+            transaction::verify_installed(&pin, &Path::new("resources").join(&pin.id))?;
+            resources.insert(pin.id, pin.checksum);
+        }
+    }
+    Ok((lock_digest()?, resources))
+}
+pub(crate) fn lock_digest() -> Result<String> {
+    Ok(crate::cache::digest(&crate::signing::read(
+        Path::new(LOCK),
+        LOCK_LIMIT,
+    )?))
 }

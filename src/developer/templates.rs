@@ -53,6 +53,12 @@ pub fn create(name: String, namespace: Option<String>, template: Template) -> Re
         "schema = 1\n\n[package]\nid = \"{id}\"\nname = \"{name}\"\nversion = \"1.0.0\"\ntype = \"{kind}\"\n\n"
     );
     if !bundle {
+        manifest.push_str("runtime = \"^1.0.0\"\n");
+        manifest.push_str(match template {
+            Template::Command => "capabilities = [\"commands\"]\n",
+            Template::Lifecycle => "capabilities = [\"resources\", \"log\"]\n",
+            _ => "capabilities = [\"log\"]\n",
+        });
         fs::create_dir(root.join("client"))?;
         fs::create_dir(root.join("shared"))?;
         fs::write(
@@ -85,70 +91,41 @@ assert(Forma.Resources.OnStop(function() Forma.Log.Info("Stopped") end).success)
     Ok(())
 }
 
-pub fn starter(name: &str, offline: bool, non_interactive: bool) -> Result<()> {
-    use std::io::{self, IsTerminal, Write};
+pub fn starter(name: &str, offline: bool, _non_interactive: bool) -> Result<()> {
     crate::namespace(name)?;
     let dest = Path::new(name);
     ensure!(
         !dest.try_exists()? && !dest.is_symlink(),
         "project already exists"
     );
-    let sdk = match sdk::current()? {
-        Some(s) if s.stable() => s,
-        _ => {
-            ensure!(
-                !non_interactive && io::stdin().is_terminal() && io::stderr().is_terminal(),
-                "run forma sdk install to select a stable SDK first"
-            );
-            eprint!("Install the compatible stable Forma SDK? [y/N] ");
-            io::stderr().flush()?;
-            let mut line = String::new();
-            io::stdin().read_line(&mut line)?;
-            ensure!(
-                matches!(line.trim().to_lowercase().as_str(), "y" | "yes"),
-                "run forma sdk install before creating a starter"
-            );
-            sdk::install_stable(offline)?
-        }
-    };
+    let sdk = sdk::required(offline)?;
     let stage = tempfile::Builder::new()
         .prefix(".forma-new-")
         .tempdir_in(".")?;
     let root = stage.path();
     let hello = root.join("packages/hello");
     fs::create_dir_all(hello.join("client"))?;
-    fs::write(hello.join("client/main.lua"), HELLO)?;
-    fs::write(
-        hello.join("package.toml"),
-        r#"schema = 1
-[package]
-id = "demo.hello"
-name = "hello"
-version = "1.0.0"
-type = "resource"
-runtime = "^0.1"
-capabilities = ["commands"]
-
-[scripts]
-client = ["client/main.lua"]
-
-[files]
-include = ["client/**"]
-
-[dependencies]
-"#,
-    )?;
-    fs::write(
-        root.join("experience.toml"),
-        r#"schema = 1
-
-[dependencies]
-"demo.hello" = "=1.0.0"
-
-[sources]
-"demo.hello" = "packages/hello"
-"#,
-    )?;
+    for (n, pin) in [
+        (
+            "experience.toml",
+            "7003cd55ee8e9d495b97fecadca23c714f0a27a7f9f4a3c79a55d751a4d9052b",
+        ),
+        (
+            "packages/hello/package.toml",
+            "309a34d2d46c551bbb8146c5164e7bb67c005303cd8ba2aaeb2122d2732e5cb6",
+        ),
+        (
+            "packages/hello/client/main.lua",
+            "9dde619a4b5b15c28977265d720b04a32642b7e06c87cd6468c0f4181cac53cd",
+        ),
+    ] {
+        let bytes = sdk::archive::file(&sdk.root, &format!("examples/first-project/{n}"))?;
+        ensure!(
+            crate::cache::digest(&bytes) == pin,
+            "starter {n} differs from reviewed SDK"
+        );
+        fs::write(root.join(n), bytes)?;
+    }
     fs::write(
         root.join(".gitignore"),
         "/.forma/\n/resources/\n/packages/*/dist/\n",
@@ -156,7 +133,7 @@ include = ["client/**"]
     fs::write(
         root.join("README.md"),
         format!(
-            "# {name}\n\nRun `forma dev` and enter `/hello` in a Forma Development world. Edit `packages/hello/client/main.lua`, then enter `/dev resources reload demo.hello` after refresh. The CLI manages `resources/`. Install a LuaLS extension for autocomplete.\n"
+            "# {name}\n\nRun `forma dev` and enter `/hello` in a Forma Development world. Edit `packages/hello/client/main.lua`, then wait for the reload acknowledgement. For manual sessions use `/dev resources reload demo.hello` after disk refresh. The CLI manages `resources/`. Install a LuaLS extension for autocomplete.\n"
         ),
     )?;
     sdk::link(root, &sdk)?;
@@ -167,6 +144,14 @@ include = ["client/**"]
         .args(["install", "--offline"])
         .status()?;
     ensure!(status.success(), "starter dependency installation failed");
+    ensure!(
+        std::process::Command::new(std::env::current_exe()?)
+            .current_dir(root)
+            .args(["install", "--frozen"])
+            .status()?
+            .success(),
+        "starter lock verification failed"
+    );
     ensure!(
         !dest.try_exists()? && !dest.is_symlink(),
         "project already exists"

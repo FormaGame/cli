@@ -1,6 +1,6 @@
 //! SDK protocol 1. Authenticate the original bytes before decoding any metadata.
 use crate::cache::digest;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ring::signature::{ED25519, UnparsedPublicKey};
 use semver::{Version, VersionReq};
@@ -14,56 +14,21 @@ pub const MAX: u64 = 8 * 1024 * 1024;
 pub const REPO: &str = "FormaGame/sdk";
 const FIXTURE: &str = "b600306cfa76723fdec395e53a9b3d9fdb78b1e2d7a23c32fcbcd2dc6d0c4092";
 // Pinned independently from the sdk-release environment. Applies only to
-// FormaGame/sdk stable and candidate manifests, never game packages.
+// FormaGame/sdk 1.0.0 manifests, never game packages.
 const PUBLIC: &str = "pTspD6+ANfMi4ZS5Y9Q/xZe79dk1/eL+k2gyeeEHkmY=";
 const REVOKED: &[&str] = &[];
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
-#[serde(rename_all = "lowercase")]
-pub enum Channel {
-    #[default]
-    Stable,
-    Candidate,
-}
-impl Channel {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Stable => "stable",
-            Self::Candidate => "candidate",
-        }
-    }
-    pub fn contract(self) -> &'static str {
-        match self {
-            Self::Stable => "0.1.0",
-            Self::Candidate => "0.2.0",
-        }
-    }
-}
-pub fn release(s: &str) -> Result<(Version, Channel)> {
-    ensure!(s.len() <= 96, "SDK version too long");
-    let v = Version::parse(s)?;
+pub const VERSION: &str = "1.0.0";
+pub const COMMIT: &str = "0b2f3c309419ea5ead47d8eec51a27ebf7aeb620";
+pub const ZIP_HASH: &str = "43e2aec6b620ead218c827b954d1d695e4b3fb516c205afa5dcd6514d3eaa035";
+pub const FINGERPRINT: &str = "ad046f15d70cdcfa1028c1be59e0c8ca17897354c8ab6a79292c47a3414921cc";
+pub fn release(s: &str) -> Result<Version> {
     ensure!(
-        v.build.is_empty() && v.to_string() == s,
-        "invalid SDK version"
+        s == VERSION,
+        "Forma Framework requires SDK 1.0.0. Migrate in a separate workspace and preserve the old lock"
     );
-    let channel = if v.pre.is_empty() {
-        Channel::Stable
-    } else {
-        let n = v.pre.strip_prefix("rc.").context("expected -rc.N")?;
-        ensure!(
-            !n.is_empty() && !n.starts_with('0') && n.bytes().all(|c| c.is_ascii_digit()),
-            "expected positive rc.N"
-        );
-        Channel::Candidate
-    };
-    Ok((v, channel))
+    Ok(Version::parse(s)?)
 }
-fn core(s: &str) -> Result<Version> {
-    let (v, ch) = release(s)?;
-    ensure!(ch == Channel::Stable, "expected plain version");
-    Ok(v)
-}
-
 // serde_json::Value normally overwrites repeated keys. Check every object,
 // including untyped nested API descriptions, before constructing a Value.
 struct Unique;
@@ -132,7 +97,7 @@ pub struct Manifest {
     name: String,
     pub version: String,
     pub contract_version: String,
-    pub channel: Channel,
+    channel: String,
     lua: String,
     pub compatibility: Compatibility,
     pub archive: Archive,
@@ -220,6 +185,10 @@ impl Trust {
         }
         let m: Manifest = serde_json::from_value(data)?;
         m.validate(version)?;
+        ensure!(
+            m.source.tag == "v1.0.0" || fixture && allow && m.source.tag.is_empty(),
+            "unsigned SDK release identity"
+        );
         Ok(Receipt {
             manifest: m,
             manifest_sha256: digest(bytes),
@@ -227,56 +196,39 @@ impl Trust {
         })
     }
 }
-fn hex(s: &str, n: usize) -> bool {
-    s.len() == n
-        && s.bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-}
 impl Manifest {
     pub fn validate(&self, version: &str) -> Result<()> {
-        let (v, ch) = release(version)?;
+        release(version)?;
         ensure!(
-            self.schema == 1 && self.name == "forma-sdk" && self.lua == "5.4",
-            "unsupported SDK schema or Lua version"
+            self.schema == 1
+                && self.name == "forma-sdk"
+                && self.lua == "5.4"
+                && self.channel == "stable",
+            "unsupported distribution metadata"
         );
         ensure!(
             self.version == version
-                && self.channel == ch
-                && self.source.tag == format!("v{version}")
+                && self.contract_version == VERSION
                 && self.source.repository == REPO
-                && hex(&self.source.commit, 40),
-            "SDK release identity mismatch"
-        );
-        let c = core(&self.contract_version)?;
-        ensure!(
-            (v.major, v.minor) == (c.major, c.minor)
-                && v.patch >= c.patch
-                && (ch == Channel::Stable || v.patch == c.patch),
-            "SDK release and contract mismatch"
+                && self.source.commit == COMMIT
+                && matches!(self.source.tag.as_str(), "" | "v1.0.0"),
+            "SDK revision differs from the reviewed Framework lock"
         );
         ensure!(
-            self.compatibility.runtime == format!("^{c}"),
-            "runtime requirement differs from contract"
+            self.compatibility.runtime == "^1.0.0" && self.compatibility.cli == "^1.0.0",
+            "invalid Framework ranges"
         );
-        core(
-            self.compatibility
-                .cli
-                .strip_prefix('^')
-                .context("expected CLI caret requirement")?,
-        )?;
         ensure!(
-            self.archive.filename == format!("forma-sdk-{version}.zip")
-                && hex(&self.archive.sha256, 64)
+            self.archive.filename == "forma-sdk-1.0.0.zip"
+                && self.archive.sha256 == ZIP_HASH
                 && (1..=MAX).contains(&self.archive.size),
-            "invalid signed archive metadata"
+            "SDK archive differs from 01 receipt"
         );
         Ok(())
     }
     pub fn compatible(&self, target: Option<&Version>) -> Result<bool> {
-        let supported = self.channel.contract();
-        let runtime = Version::parse(supported)?;
-        Ok(self.contract_version == supported
-            && VersionReq::parse(&self.compatibility.runtime)?.matches(target.unwrap_or(&runtime))
+        Ok(VersionReq::parse(&self.compatibility.runtime)?
+            .matches(target.unwrap_or(&Version::parse(VERSION)?))
             && VersionReq::parse(&self.compatibility.cli)?
                 .matches(&Version::parse(env!("CARGO_PKG_VERSION"))?))
     }

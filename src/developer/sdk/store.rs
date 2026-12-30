@@ -2,7 +2,7 @@ use super::{
     Sdk,
     archive::{self, Files},
     github::{self, Assets, Transport},
-    manifest::{self, Channel, MAX, Receipt, Trust},
+    manifest::{self, MAX, Receipt, Trust},
 };
 use crate::{cache::digest, signing::read};
 use anyhow::{Context, Result, bail, ensure};
@@ -74,7 +74,6 @@ pub struct Store {
     _guard: File,
 }
 pub struct Selection<'a> {
-    pub channel: Channel,
     pub exact: Option<&'a str>,
     pub target: Option<&'a Version>,
     pub offline: bool,
@@ -151,7 +150,7 @@ impl Store {
             .open(lock)
             .context("cannot write Forma data directory")?;
         guard
-            .try_lock()
+            .lock()
             .context("another SDK operation is active. Retry shortly")?;
         let path = root.join("sdks.json");
         let config: Config = if safe(&path)? {
@@ -195,10 +194,6 @@ impl Store {
             && let Some(v) = self.project_pin.as_ref().or(self.config.selected.as_ref())
         {
             let sdk = self.load(v)?;
-            ensure!(
-                sdk.stable() || self.config.selected.as_ref() == Some(v),
-                "explicitly select the candidate with forma sdk use {v}"
-            );
             super::editor::link(root, &sdk)?;
         }
         Ok(())
@@ -210,10 +205,10 @@ impl Store {
         atomic(&self.root.join("sdks.json"), &bytes)
     }
     fn path(&self, kind: &str, v: &str) -> Result<PathBuf> {
-        let (_, channel) = manifest::release(v)?;
+        manifest::release(v)?;
         let parent = self.root.join(kind);
         directory(&parent)?;
-        let dir = parent.join(channel.name());
+        let dir = parent.join("stable");
         directory(&dir)?;
         let p = dir.join(v);
         safe(&p)?;
@@ -334,8 +329,8 @@ impl Store {
         let mut releases = BTreeMap::new();
         if q.offline || q.repair {
             for v in self.config.official.keys() {
-                let (version, ch) = manifest::release(v)?;
-                if ch == q.channel && q.exact.is_none_or(|s| s == v) {
+                let version = manifest::release(v)?;
+                if q.exact.is_none_or(|s| s == v) {
                     releases.insert(version, None);
                 }
             }
@@ -348,14 +343,14 @@ impl Store {
             releases.clear();
         }
         if !q.offline && releases.is_empty() {
-            for (v, a) in github::discover(http, q.channel, q.exact)? {
+            for (v, a) in github::discover(http, q.exact)? {
                 releases.insert(v, Some(a));
             }
         }
         ensure!(
             !releases.is_empty(),
             "no matching {} SDK release {}",
-            q.channel.name(),
+            "Framework 1.0.0",
             q.exact.unwrap_or(if q.offline {
                 "in verified cache"
             } else {
@@ -386,22 +381,12 @@ impl Store {
                     || self.config.official.contains_key(&v),
                 "local SDK {v} already registered. Unregister it with forma sdk remove {v} first"
             );
-            if q.exact.is_none()
-                && let Some(old) = &self.config.selected
-                && let Ok((current, line)) = manifest::release(old)
-                && line == q.channel
-            {
-                ensure!(
-                    version >= current,
-                    "refusing automatic SDK downgrade. Specify --version explicitly"
-                );
-            }
             self.activate(&v, data, q.repair)?;
             return Ok(v);
         }
         bail!(
             "no compatible {} SDK for CLI {} and target runtime. Check forma doctor",
-            q.channel.name(),
+            "Framework 1.0.0",
             env!("CARGO_PKG_VERSION")
         )
     }
@@ -560,7 +545,7 @@ impl Store {
             ensure!(!install, "missing SDK. Run forma sdk repair");
         }
         let m = &data.receipt.manifest;
-        let select = !repair && (m.channel == Channel::Stable || self.config.selected.is_none());
+        let select = !repair;
         if !cache
             && !install
             && self.config.installations.contains_key(v)
@@ -623,7 +608,7 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let s = Store::open(tmp.path().into(), Trust::default())?;
         let j = Journal {
-            version: "0.1.2".into(),
+            version: "1.0.0".into(),
             id: digest(b"test"),
             cache: true,
             install: false,

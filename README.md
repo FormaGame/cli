@@ -4,20 +4,19 @@
 
 ## Start a game
 
-This walkthrough needs the next CLI build. Released CLI versions through v0.1.2 use the older local SDK setup. See the [developer guide](docs/development.md) for building this revision.
+Use the Framework **1.0.0 engineering kit** with a compatible standalone game installation. Keep the extracted `sdk` folder beside `forma` or `forma.exe` and put that directory on PATH.
 
-1. Download the CLI for your platform from [GitHub Releases](https://github.com/FormaGame/cli/releases), check the archive against `checksums.sha256`, and put the extracted `forma` or `forma.exe` on your PATH.
-2. Run `forma sdk install`. The CLI verifies and installs the official Lua SDK.
-3. Run `forma new my-game` to create a starter experience.
-4. Enter it with `cd my-game`.
-5. Run `forma dev` with a compatible Forma Development client. If the CLI cannot find it, run `forma config set client "D:\Forma\Forma.exe"` once with your actual path, then retry.
-6. Enter a world, open the command bar and type `/hello`. Expect **Hello from Forma!**
+```sh
+forma new my-game
+cd my-game
+forma dev
+```
 
-Edit `packages/hello/client/main.lua`. After the CLI reports a refresh, enter `/dev resources reload demo.hello` in the game. Keep edits out of the managed `resources/` directory.
+Creation selects the reviewed SDK, installs the starter offline, verifies its lock and links LuaLS and WebUI declarations. Edit `packages/hello/client/main.lua`. The CLI manages `resources/`.
 
-A LuaLS editor extension enables autocomplete. The CLI supplies the declarations and Lua 5.4 syntax checks. The SDK and client are separate downloads. Shipping clients ignore local experiences.
+A trusted Windows client must handle native approval and confirm resource readiness. In the starter, `/hello` returns **Greeted** and logs **Welcome to Forma!**. Native acceptance is pending. On macOS, reload is manual. Without a game, use `forma dev --watch-only` for local refresh and `forma doctor` to check what is missing.
 
-See [SDK management, templates and troubleshooting](docs/development.md) and the [Windows acceptance checklist](docs/runtime-integration.md).
+See [SDK setup and recovery](docs/development.md) and [client integration](docs/runtime-integration.md).
 
 ## Build a resource
 

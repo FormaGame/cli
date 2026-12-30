@@ -152,6 +152,9 @@ impl Stage {
         self.finish(false)
     }
     pub fn finish(self, retain: bool) -> Result<()> {
+        self.confirm(retain, || Ok(()))
+    }
+    pub fn confirm(self, retain: bool, accept: impl FnOnce() -> Result<()>) -> Result<()> {
         if self.targets.is_empty() {
             return Ok(());
         }
@@ -162,6 +165,7 @@ impl Stage {
             for name in self.targets {
                 swap(active, Path::new(&name))?;
             }
+            accept()?;
             // Moving out of active is the commit point.
             fs::rename(active, self.temp.path())?;
             Ok(())
@@ -274,5 +278,49 @@ fn rollback(active: &Path) -> Result<()> {
         .tempdir_in(active.parent().unwrap())?;
     fs::rename(active, recovered.path().join("rolled-back"))?;
     eprintln!("Recovered files retained at {}", recovered.keep().display());
+    Ok(())
+}
+
+#[test]
+fn rejected_reload_restores_installed_tree_and_lock() -> Result<()> {
+    // Only the isolated child runs the relative-path transaction.
+    if std::env::var_os("FORMA_TRANSACTION_CHILD").is_none() {
+        let tmp = tempfile::tempdir()?;
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "transaction::rejected_reload_restores_installed_tree_and_lock",
+            ])
+            .current_dir(tmp.path())
+            .env("FORMA_TRANSACTION_CHILD", "1")
+            .status()?;
+        ensure!(status.success(), "transaction test failed");
+        return Ok(());
+    }
+    fs::create_dir("resources")?;
+    fs::create_dir("resources/demo.hello")?;
+    fs::write("resources/demo.hello/main.lua", "previous")?;
+    fs::File::create_new("forma.lock")?.write_all(b"previous")?;
+    use std::io::Write;
+    let _guard = begin()?;
+    let mut tx = Stage::new()?;
+    let dir = tx.temp.path().join("new/resources/demo.hello");
+    fs::create_dir(&dir)?;
+    fs::write(dir.join("main.lua"), "next")?;
+    tx.targets.push("resources/demo.hello".into());
+    tx.write("forma.lock", "next")?;
+    let err = tx
+        .confirm(false, || {
+            assert_eq!(fs::read_to_string("forma.lock")?, "next");
+            assert_eq!(fs::read_to_string("resources/demo.hello/main.lua")?, "next");
+            anyhow::bail!("reload_failed")
+        })
+        .unwrap_err();
+    assert_eq!(err.to_string(), "reload_failed");
+    assert_eq!(fs::read_to_string("forma.lock")?, "previous");
+    assert_eq!(
+        fs::read_to_string("resources/demo.hello/main.lua")?,
+        "previous"
+    );
     Ok(())
 }
