@@ -54,17 +54,59 @@ jobs:
             ForEach-Object { ConvertFrom-Json $_ } |
             Where-Object { $_.target.name -eq 'windows_pipe' -and $_.executable }
           if (!$suite.executable) { throw 'Missing Windows test harness' }
+          Write-Host "Stage 1: Temporary account initialization"
           $user = "forma" + [guid]::NewGuid().ToString('N').Substring(0,10)
           $secret = ConvertTo-SecureString ([guid]::NewGuid().ToString('N') + 'aA1!') -AsPlainText -Force
           $account = New-LocalUser -Name $user -Password $secret
+          $diagDir = Join-Path $env:RUNNER_TEMP ("forma-ipc-" + [guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $diagDir -Force | Out-Null
+          $stdoutLog = Join-Path $diagDir 'stdout.log'
+          $stderrLog = Join-Path $diagDir 'stderr.log'
+          $stageLog = Join-Path $diagDir 'stages.log'
           try {
             Add-LocalGroupMember -SID 'S-1-5-32-545' -Member $account
+            & icacls $diagDir /grant "*$($account.SID):(OI)(CI)M" /Q | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "Failed to grant diagnostic log access (icacls exit $LASTEXITCODE)" }
             $cred = [pscredential]::new("$env:COMPUTERNAME\$user", $secret)
-            $env:FORMA_SDK_EXTRACTED = "$pwd\.sdk-producer\dist\extracted"
-            $proc = Start-Process -FilePath $suite.executable -ArgumentList "--required `"$env:FORMA_SDK_EXTRACTED`"" -Credential $cred -LoadUserProfile -WorkingDirectory $pwd -Wait -PassThru
-            if ($proc.ExitCode -ne 0) { throw "IPC test failed with $($proc.ExitCode)" }
+            $sdkPath = "$pwd\.sdk-producer\dist\extracted"
+            $proc = Start-Process -FilePath $suite.executable `
+              -ArgumentList "--required `"$sdkPath`" --diag `"$stageLog`"" `
+              -Credential $cred -LoadUserProfile -WorkingDirectory $pwd `
+              -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog `
+              -Wait -PassThru
+            if ($proc.ExitCode -ne 0) {
+              Write-Host "::group::Unelevated Windows IPC failure diagnostics"
+              foreach ($pair in @(
+                @('stages.log', $stageLog),
+                @('stdout.log', $stdoutLog),
+                @('stderr.log', $stderrLog)
+              )) {
+                $label, $file = $pair
+                if (Test-Path $file) {
+                  $content = Get-Content -Path $file -Raw
+                  if ($content) {
+                    Write-Host "--- $label ---"
+                    Write-Host $content
+                  } else {
+                    Write-Host "--- $label (empty) ---"
+                  }
+                } else {
+                  Write-Host "--- $label (not created) ---"
+                }
+              }
+              Write-Host "::endgroup::"
+              throw "IPC test failed with $($proc.ExitCode)"
+            }
+            if (Test-Path $stageLog) {
+              Write-Host "--- Unelevated Windows IPC stages ---"
+              Get-Content -Path $stageLog | Where-Object { $_ -match 'Stage ' } | ForEach-Object { Write-Host $_ }
+            }
           } finally {
-            Remove-LocalUser -SID $account.SID
+            Write-Host "Stage 15: Cleanup temporary Windows account and diagnostic logs"
+            if (Test-Path $diagDir) {
+              Remove-Item -Path $diagDir -Recurse -Force -ErrorAction SilentlyContinue
+            }
+            Remove-LocalUser -SID $account.SID -ErrorAction SilentlyContinue
           }
       - name: Assemble and verify Windows engineering kit
         if: runner.os == 'Windows'
@@ -246,16 +288,23 @@ jobs:
 
           with tempfile.TemporaryDirectory() as tmp:
               work = pathlib.Path(tmp)
+              extracted = work / "extracted-kit"
+              shutil.copytree(kit, extracted)
               env = {**os.environ, "FORMA_DATA_DIR": str(work / "data")}
               env.pop("FORMA_CLIENT", None)
-              forma_exe = str((kit / "forma.exe").resolve())
+              env.pop("FORMA_SDK_EXTRACTED", None)
+              env.pop("FORMA_SDK_FIXTURES", None)
+              forma_exe = str((extracted / "forma.exe").resolve())
               subprocess.run([forma_exe, "--version"], cwd=work, env=env, check=True)
+              subprocess.run([forma_exe, "client", "list"], cwd=work, env=env, check=True)
               out = subprocess.check_output([forma_exe, "client", "list", "--json"], cwd=work, env=env, text=True)
               assert json.loads(out)["ok"] is True
-              subprocess.run([forma_exe, "new", "kit-smoke", "--offline"], cwd=work, env=env, check=True)
-              doc = subprocess.check_output([forma_exe, "doctor", "--json"], cwd=work / "kit-smoke", env=env, text=True)
-              assert json.loads(doc)["ok"] is True
-              chk = subprocess.check_output([forma_exe, "check", "--json"], cwd=work / "kit-smoke", env=env, text=True)
+              subprocess.run([forma_exe, "new", "my-game", "--offline"], cwd=work, env=env, check=True)
+              doc_raw = subprocess.check_output([forma_exe, "doctor", "--json"], cwd=work / "my-game", env=env, text=True)
+              doc = json.loads(doc_raw)
+              assert doc["ok"] is True, doc
+              assert any(c["check"] == "sdk" and c["status"] == "pass" and "1.0.0" in c["message"] for c in doc["checks"]), doc
+              chk = subprocess.check_output([forma_exe, "check", "--json"], cwd=work / "my-game", env=env, text=True)
               assert json.loads(chk)["ok"] is True
           print(f"Verified Windows engineering kit with {len(kit_files)} hashed files.")
       - if: runner.os == 'Windows'

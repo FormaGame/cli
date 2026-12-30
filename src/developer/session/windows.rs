@@ -68,10 +68,11 @@ fn identity(process: HANDLE) -> Result<Identity> {
     // Keep token buffers alive while reading their pointer-bearing structures.
     unsafe {
         let mut h = null_mut();
-        check(OpenProcessToken(process, TOKEN_QUERY, &mut h))?;
+        check(OpenProcessToken(process, TOKEN_QUERY, &mut h)).context("OpenProcessToken failed")?;
         let token = own(h)?;
         let sid = |class| -> Result<String> {
-            let data = token_data(&token, class)?;
+            let data = token_data(&token, class)
+                .with_context(|| format!("GetTokenInformation({class}) failed"))?;
             let p = data.as_ptr();
             let id = if class == TokenLogonSid {
                 let groups = &*p.cast::<TOKEN_GROUPS>();
@@ -81,7 +82,7 @@ fn identity(process: HANDLE) -> Result<Identity> {
                 (*p.cast::<SID_AND_ATTRIBUTES>()).Sid
             };
             let mut raw = null_mut();
-            check(ConvertSidToStringSidW(id, &mut raw))?;
+            check(ConvertSidToStringSidW(id, &mut raw)).context("ConvertSidToStringSidW failed")?;
             let _guard = Local(raw.cast());
             let mut n = 0;
             while *raw.add(n) != 0 {
@@ -121,7 +122,8 @@ fn pipe(id: &Identity) -> Result<(File, OwnedHandle)> {
             SDDL_REVISION_1,
             &mut desc,
             null_mut(),
-        ))?;
+        ))
+        .context("ConvertStringSecurityDescriptorToSecurityDescriptorW failed")?;
         let _desc = Local(desc);
         let attrs = SECURITY_ATTRIBUTES {
             nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
@@ -137,7 +139,8 @@ fn pipe(id: &Identity) -> Result<(File, OwnedHandle)> {
             65536,
             0,
             &attrs,
-        ))?;
+        ))
+        .context("CreateNamedPipeW failed")?;
         let client = own(CreateFileW(
             name.as_ptr(),
             rights,
@@ -146,17 +149,20 @@ fn pipe(id: &Identity) -> Result<(File, OwnedHandle)> {
             OPEN_EXISTING,
             FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
             null_mut(),
-        ))?;
+        ))
+        .context("CreateFileW on private named pipe failed")?;
         let mut pid = 0;
         check(GetNamedPipeServerProcessId(
             client.as_raw_handle(),
             &mut pid,
-        ))?;
+        ))
+        .context("GetNamedPipeServerProcessId failed")?;
         ensure!(pid == GetCurrentProcessId(), "unexpected pipe owner");
         check(GetNamedPipeClientProcessId(
             server.as_raw_handle(),
             &mut pid,
-        ))?;
+        ))
+        .context("GetNamedPipeClientProcessId failed")?;
         ensure!(pid == GetCurrentProcessId(), "unexpected pipe connector");
         Ok((File::from(server), client))
     }
@@ -252,16 +258,25 @@ pub fn launch(exe: &std::path::Path, version: u8, extra: bool) -> Result<Peer> {
             null(),
             &start.StartupInfo,
             &mut info,
-        ))?;
+        ))
+        .context("CreateProcessW failed")?;
         drop(child);
         let process = own(info.hProcess)?;
         let thread = own(info.hThread)?;
         // Abort only a never-started suspended child if its token differs.
-        if identity(process.as_raw_handle()).as_ref().ok() != Some(&parent)
-            || ResumeThread(thread.as_raw_handle()) == u32::MAX
-        {
+        let child_id = identity(process.as_raw_handle());
+        if child_id.as_ref().ok() != Some(&parent) {
             TerminateProcess(process.as_raw_handle(), 1);
-            anyhow::bail!("cannot verify or start developer process");
+            match child_id {
+                Err(e) => {
+                    return Err(e.context("cannot read developer child process token"));
+                }
+                Ok(_) => anyhow::bail!("developer child process token differs from parent"),
+            }
+        }
+        if ResumeThread(thread.as_raw_handle()) == u32::MAX {
+            TerminateProcess(process.as_raw_handle(), 1);
+            anyhow::bail!("ResumeThread failed for developer process");
         }
         let mut peer = Peer::connect(Reader(server.try_clone()?), server, version, extra)?;
         peer.process = Some(Process(process));
