@@ -91,6 +91,60 @@ fn revoked_guidance(reason: &str) -> &'static str {
     }
 }
 
+#[derive(Debug)]
+pub struct Finished(pub &'static str);
+impl std::fmt::Display for Finished {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for Finished {}
+
+fn classify_exit(code: Option<u32>, announced: bool) -> Result<()> {
+    match (code, announced) {
+        (Some(0), true) => Err(Finished("Game closed normally.").into()),
+        (Some(0), false) => bail!("Game exited without a shutdown notification. Restart forma dev"),
+        (Some(n), _) => bail!("Game exited unexpectedly (0x{n:08x}). Check the game crash log"),
+        (None, true) => {
+            bail!("Shutdown was announced but a normal game exit could not be verified")
+        }
+        (None, false) => bail!("Unexpected developer pipe closure. Restart forma dev"),
+    }
+}
+
+fn local_location(message: &str, root: &std::path::Path) -> Option<String> {
+    // Accept a leading relative Lua location only if the script exists in
+    // this exact staged resource. Never copy arbitrary surrounding peer text.
+    static LOCATION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^(?:[a-z_]{1,32}: )?((?:client|shared|server)/(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+\.lua):([1-9][0-9]{0,8}):").unwrap()
+    });
+    let parts = LOCATION.captures(message)?;
+    let name = parts.get(1)?.as_str();
+    if name.len() > 192 {
+        return None;
+    }
+    let mut path = root.to_owned();
+    for component in name.split('/') {
+        path.push(component);
+        if !super::sdk::store::safe(&path).ok()? {
+            return None;
+        }
+    }
+    path.is_file().then(|| format!("{}:{}", name, &parts[2]))
+}
+fn safe_message(message: &str) -> &'static str {
+    match message {
+        "Ready" => "Ready",
+        "Lua error" => "Lua error",
+        "Dependency failed" => "Dependency failed",
+        m if m.contains("attempt to index a nil value") => "Attempt to index a nil value.",
+        m if m.contains("attempt to call a nil value") => "Attempt to call a nil value.",
+        m if m.contains("syntax error") => "Lua syntax error.",
+        m if m.contains("stack overflow") => "Lua stack overflow.",
+        _ => "",
+    }
+}
+
 /// Free-form peer text is private. Only show reviewed literals and structured locations.
 fn diagnostic(body: &Value) {
     let code = body["code"]
@@ -120,13 +174,10 @@ fn diagnostic(body: &Value) {
             )
         })
         .unwrap_or("diagnostic");
-    let msg = match body["message"].as_str() {
-        Some("Ready") => "Ready",
-        Some("Lua error") => "Lua error",
-        Some("Dependency failed") => "Dependency failed",
-        _ => "[private text omitted]",
-    };
-    eprintln!("{code} {msg}");
+    let msg = safe_message(body["message"].as_str().unwrap_or_default());
+    if !msg.is_empty() || body["stack"].is_array() {
+        eprintln!("{code} {msg}");
+    }
     if let Some(stack) = body["stack"].as_array() {
         for loc in stack {
             eprintln!("  {}:{}", loc["file"].as_str().unwrap_or("?"), loc["line"]);
@@ -217,16 +268,44 @@ impl Peer {
         }
         Ok(frame)
     }
-    fn alive(&self) -> Result<()> {
+    fn exit_code(&self, _wait: u32) -> Result<Option<u32>> {
         #[cfg(windows)]
         if let Some(p) = &self.process {
-            p.alive()?;
+            return p.exit_code(_wait);
         }
-        Ok(())
+        Ok(None)
+    }
+    fn inbound(&self, data: Result<Vec<u8>>) -> Result<Vec<u8>> {
+        match data {
+            Ok(bytes) => Ok(bytes),
+            Err(err) if err.to_string() == "developer session disconnected" => {
+                classify_exit(self.exit_code(300)?, false)?;
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
     }
     fn event(&mut self, f: &Value) -> Result<()> {
         let method = f["method"].as_str().unwrap();
         let b = &f["body"];
+        // The reviewed Shipping peer reports menu exit as cancelled. Never
+        // translate a cancellation alone, EOF alone or a crash to success.
+        if self.active
+            && ((self.version == 2
+                && method == "session.failure"
+                && b["code"] == "cancelled"
+                && b["message"] == "The game ends.")
+                || (self.version == 1 && method == "session.closed" && b["reason"] == "exit"))
+        {
+            let status = self.exit_code(10000)?;
+            if let Ok(next) = self.input.try_recv() {
+                ensure!(
+                    next.is_err_and(|e| e.to_string() == "developer session disconnected"),
+                    "unexpected data after game shutdown"
+                );
+            }
+            return classify_exit(status, true);
+        }
         match method {
             "session.failure" | "experience.failed" | "session.rejected" => {
                 diagnostic(b);
@@ -329,7 +408,10 @@ impl Peer {
                 }
                 if matches!(method, "resource.started" | "resource.reloaded") {
                     ensure!(
-                        b["checksum"] == *self.staged.get(id).unwrap_or(checksum)
+                        (b["checksum"] == *self.staged.get(id).unwrap_or(checksum)
+                            || (method == "resource.started"
+                                && self.stopped.contains(id)
+                                && b["checksum"] == *checksum))
                             && g >= *generation
                             && (!self.stopped.contains(id) || g > *generation),
                         "resource event and installed lock differ"
@@ -341,7 +423,9 @@ impl Peer {
                     method,
                     "resource.log" | "resource.error" | "resource.failed"
                 ) {
-                    eprint!("[{id} generation {g}] ");
+                    if method != "resource.log" {
+                        eprintln!("[{id} generation {g}] {method}");
+                    }
                     diagnostic(b);
                 }
             }
@@ -353,11 +437,12 @@ impl Peer {
     fn wait(&mut self, request: &str, methods: &[&str], seconds: u64) -> Result<Value> {
         let deadline = Instant::now() + Duration::from_secs(seconds);
         loop {
-            self.alive()?;
-            ensure!(
-                !STOP.load(Ordering::Relaxed) || request == "session.stop",
-                "interrupted developer session"
-            );
+            if STOP.load(Ordering::Relaxed) && request != "session.stop" {
+                if let Some(code) = self.exit_code(0)? {
+                    classify_exit(Some(code), false)?;
+                }
+                return Err(Finished("Developer session interrupted.").into());
+            }
             if Instant::now() >= deadline {
                 if request == "resource.reload" && self.version == 1 {
                     self.send("session.cancel", json!({"request":self.sent}))?;
@@ -367,7 +452,7 @@ impl Peer {
                 );
             }
             let bytes = match self.input.recv_timeout(Duration::from_millis(30)) {
-                Ok(b) => b?,
+                Ok(b) => self.inbound(b)?,
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(_) => bail!("developer session disconnected or overloaded"),
             };
@@ -405,11 +490,10 @@ impl Peer {
         }
     }
     pub fn idle(&mut self) -> Result<()> {
-        self.alive()?;
         loop {
             match self.input.try_recv() {
                 Ok(bytes) => {
-                    let f = self.parse(bytes?)?;
+                    let f = self.parse(self.inbound(bytes)?)?;
                     self.event(&f)?;
                 }
                 Err(mpsc::TryRecvError::Empty) => return Ok(()),
@@ -544,6 +628,7 @@ impl Peer {
     ) -> Result<()> {
         let checksum = changes.get(id).context("missing new checksum")?.clone();
         self.idle()?;
+        let started = Instant::now();
         let previous = self.inspect(id)?;
         self.staged = changes;
         self.send(
@@ -558,8 +643,20 @@ impl Peer {
         let staged = std::mem::take(&mut self.staged);
         let f = response?;
         if f["method"] == "resource.failed" {
-            diagnostic(&f["body"]);
-            return Err(Rejected(format!("{id} reload failed ({})", f["body"]["code"])).into());
+            let b = &f["body"];
+            let code = b["code"].as_str().unwrap_or("internal");
+            if let Some(loc) = local_location(
+                b["message"].as_str().unwrap_or_default(),
+                &std::path::Path::new("resources").join(id),
+            ) {
+                eprintln!("[{id}] {loc}");
+            }
+            let hint = if code == "reload_failed" {
+                "Correct the script and save again."
+            } else {
+                failure_guidance(code)
+            };
+            return Err(Rejected(format!("[{id}] Reload failed ({code}, previous generation {previous}). {} {hint} In Forma use /dev resources errors {id}",safe_message(b["message"].as_str().unwrap_or_default()))).into());
         }
         let b = if self.version == 1 { &f } else { &f["body"] };
         let g = b["generation"]
@@ -576,7 +673,10 @@ impl Peer {
                 .1 = sum;
         }
         self.resources.insert(id.into(), (g, checksum));
-        println!("Reloaded {id} at generation {g}");
+        println!(
+            "[{id}] Reloaded in {} ms · generation {g}",
+            started.elapsed().as_millis()
+        );
         Ok(())
     }
     pub fn stop(&mut self) -> Result<()> {

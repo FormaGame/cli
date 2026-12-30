@@ -175,11 +175,12 @@ jobs:
 
           3. Register a Packaged Forma Client
           -----------------------------------
-          Option A - Reviewed FormaGame/forma 03-receipt Win64 Shipping or Development build:
+          Option A - Original reviewed 03 binaries only. For 06, 07 or rebuilds use option B:
             forma client register "C:\\Path\\To\\Packaged\\Windows"
 
           Option B - Local build with an independently verified engineering receipt
           (or reviewed FormaGame/forma Docs/RuntimeInventory.json):
+            # Compare against the independent build handoff before trusting this receipt.
             $sha = (Get-FileHash -Algorithm SHA256 "C:\\Path\\To\\receipt.json").Hash.ToLowerInvariant()
             forma client register "C:\\Path\\To\\Packaged\\Windows" --receipt "C:\\Path\\To\\receipt.json" --receipt-sha256 $sha
 
@@ -200,7 +201,9 @@ jobs:
             forma check --json
             forma dev
 
-          Approve the project in Forma when prompted. Without a registered client, use:
+          Approve the project in Forma when prompted. Run /dev resources errors demo.hello
+          in game for startup failures. Stop dev before forma clean --dry-run or forma clean.
+          Without a registered client, use:
             forma dev --watch-only
           """
           instructions = "\n".join(line[10:] if line.startswith("          ") else line for line in instructions.splitlines()) + "\n"
@@ -300,6 +303,8 @@ jobs:
               subprocess.run([forma_exe, "client", "list"], cwd=work, env=env, check=True)
               out = subprocess.check_output([forma_exe, "client", "list", "--json"], cwd=work, env=env, text=True)
               assert json.loads(out)["ok"] is True
+              info = subprocess.check_output([forma_exe, "sdk", "info", "--json"], cwd=work, env=env, text=True)
+              assert json.loads(info)["state"] == "available"
               subprocess.run([forma_exe, "new", "my-game", "--offline"], cwd=work, env=env, check=True)
               doc_raw = subprocess.check_output([forma_exe, "doctor", "--json"], cwd=work / "my-game", env=env, text=True)
               doc = json.loads(doc_raw)

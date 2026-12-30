@@ -47,3 +47,21 @@ cargo build --locked --release --bin forma
 ```
 
 The test suite uses local mock services. Without the two fixture variables the archive and onboarding tests skip their external inputs. CI compares all four SDK asset digests before running tests.
+
+## First run and recovery
+
+`forma sdk info` and `forma sdk list` work on a fresh profile. An available portable SDK is still unselected until installation or creation. Use `forma sdk info --json` to distinguish missing, available, installed and selected states. A damaged or incompatible installation reports an error. Restore a portable kit to a fresh folder or use `forma sdk repair --offline` for managed files with a verified cache.
+
+| What changed | What to do |
+| --- | --- |
+| Lua or compatible package metadata | Save and wait for acknowledgement. The game reloads the root and affected dependants. |
+| Dependency added, removed or changed, version or source changed | Restore the declaration to keep watching, or stop dev, review requirements, run `forma install`, then `forma dev`. |
+| New capability requested | Review the declaration and follow the same reinstall flow. Approve in Forma if permitted. |
+| Startup or reload failure | Fix the script and save again. Use `/dev resources errors demo.catalog` with the affected ID. Base IPC may omit script details. |
+| Rollback unverified or external lock change | Stop editing, run `forma doctor` and inspect `forma repair --dry-run` before restarting. |
+
+### Recovery retention
+
+Stop the watcher and run `forma clean --dry-run` from the experience to inspect recovery directories. Run `forma clean` to remove the last verified rejected candidate. Both operations require the dev and install locks. A pending installation requires recovery through `forma install` first.
+
+For each project the CLI normally retains one rejected candidate under `.forma/recovered-*`. It verifies the rolled-back tree against the staged bytes and records the name and digest outside the project under `framework-1/recovery`. A later verified failure replaces the previous unmodified candidate. Interrupted journals, modified copies, links, unrelated directories and legacy recoveries lacking a receipt are preserved for manual review. Do not delete an active installation journal.

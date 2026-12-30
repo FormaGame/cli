@@ -1239,7 +1239,7 @@ fn resolve_from(inv: &Inventory, selected: Option<&str>, project: Option<&Path>)
     let actual = digest(&mut image)?;
     ensure!(
         actual == b.sha256,
-        "client '{id}' executable checksum changed since registration. Re-register with 'forma client register <path>' or remove with 'forma client remove {id}'"
+        "client '{id}' executable checksum changed since registration. Verify the new build, then run 'forma client register <path> --receipt <file> --receipt-sha256 <trusted-digest>' or remove with 'forma client remove {id}'"
     );
     Ok(Client {
         id,
@@ -1258,15 +1258,20 @@ pub struct Diagnosis {
     pub stale_warning: Option<String>,
 }
 
-pub fn diagnosis() -> Diagnosis {
+pub fn diagnosis(json: bool) -> Diagnosis {
     let summary = resolve(None).map(|c| {
         format!(
-            "standalone client '{}' verified ({} · IPC {} · {} · {}) · {}",
+            "standalone client '{}' verified ({} · IPC {} · {} · {}) · {} · {}",
             c.id,
             c.build,
             c.ipc,
             if c.extra { session::PROFILE } else { "base" },
             c.provenance,
+            if json {
+                "verified executable".into()
+            } else {
+                c.exe.display().to_string()
+            },
             if cfg!(windows) {
                 "native readiness requires forma dev"
             } else {
@@ -1504,6 +1509,17 @@ fn execute(action: Action, json_out: bool, emitted_json: &mut bool) -> Result<()
         Action::Info { id } => {
             let inv = load_inventory(&path)?;
             let project = current_project_dir();
+            let selection = selected_override(None)?;
+            let reason = if sdk::configured_client()?.is_some() {
+                "saved client override"
+            } else if selection.is_some() {
+                "FORMA_CLIENT"
+            } else if inv.default.is_some() {
+                "registered default"
+            } else {
+                "sole registration"
+            };
+            let selected = select_entry(&inv, selection.as_deref());
             let target = if let Some(explicit) = id {
                 inv.clients
                     .iter()
@@ -1512,10 +1528,10 @@ fn execute(action: Action, json_out: bool, emitted_json: &mut bool) -> Result<()
                         format!("client '{explicit}' is not registered. Run 'forma client list'")
                     })?
             } else {
-                select_entry(&inv, selected_override(None)?.as_deref())?
+                *selected.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?
             };
-            let active = inv.default.as_deref() == Some(target.effective_id().as_str())
-                || (inv.default.is_none() && inv.clients.len() == 1);
+            let active = selected.is_ok_and(|b| b.effective_id() == target.effective_id());
+            let reason = if active { reason } else { "not selected" };
             let h = evaluate_entry(target, active, project.as_deref());
             if json_out {
                 *emitted_json = true;
@@ -1525,11 +1541,13 @@ fn execute(action: Action, json_out: bool, emitted_json: &mut bool) -> Result<()
                         "schema": 1,
                         "ok": h.ok,
                         "client": h,
+                        "selection":reason,
                         "default": inv.default,
                     })
                 );
             } else {
                 println!("ID:          {}", h.id);
+                println!("Selection:   {reason}");
                 println!("Status:      {}", h.status);
                 println!("Active:      {}", if h.active { "yes" } else { "no" });
                 println!("Platform:    {}", h.platform);
@@ -1587,7 +1605,7 @@ fn execute(action: Action, json_out: bool, emitted_json: &mut bool) -> Result<()
                     format!("client '{id}' is not registered. Run 'forma client list'")
                 })?
                 .clone();
-            let h = evaluate_entry(&entry, true, None);
+            let mut h = evaluate_entry(&entry, true, None);
             ensure!(
                 h.ok,
                 "cannot select unhealthy client '{id}' ({}). {}",
@@ -1596,6 +1614,12 @@ fn execute(action: Action, json_out: bool, emitted_json: &mut bool) -> Result<()
             );
             inv.default = Some(id.clone());
             save_inventory(&path, &inv)?;
+            sdk::clear_client()?;
+            h.active = select_entry(&inv, selected_override(None)?.as_deref())
+                .is_ok_and(|b| b.effective_id() == id);
+            if env::var_os("FORMA_CLIENT").is_some() && !json_out {
+                eprintln!("FORMA_CLIENT overrides the registered default until unset.");
+            }
             if json_out {
                 *emitted_json = true;
                 println!(

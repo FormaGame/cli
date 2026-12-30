@@ -93,6 +93,14 @@ impl Project {
                 .chain(assets.iter().map(|n| (n, true)))
             {
                 manifest::safe_path(name)?;
+                if role == "client" {
+                    ensure!(
+                        !name.split('/').any(|part| ["server", "private", ".private"]
+                            .iter()
+                            .any(|dir| part.eq_ignore_ascii_case(dir))),
+                        "server or private path in client distribution: {name}"
+                    );
+                }
                 ensure!(
                     name.starts_with(&format!("{group}/"))
                         || (group == "client" && name.starts_with("ui/") && is_asset),

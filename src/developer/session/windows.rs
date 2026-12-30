@@ -102,12 +102,17 @@ fn identity(process: HANDLE) -> Result<Identity> {
 }
 pub(super) struct Process(OwnedHandle);
 impl Process {
-    pub fn alive(&self) -> Result<()> {
-        ensure!(
-            unsafe { WaitForSingleObject(self.0.as_raw_handle(), 0) } == WAIT_TIMEOUT,
-            "development client exited"
-        );
-        Ok(())
+    pub fn exit_code(&self, wait_ms: u32) -> Result<Option<u32>> {
+        let handle = self.0.as_raw_handle();
+        match unsafe { WaitForSingleObject(handle, wait_ms) } {
+            WAIT_TIMEOUT => Ok(None),
+            WAIT_OBJECT_0 => {
+                let mut code = 0;
+                check(unsafe { GetExitCodeProcess(handle, &mut code) })?;
+                Ok(Some(code))
+            }
+            _ => Err(io::Error::last_os_error().into()),
+        }
     }
 }
 fn pipe(id: &Identity) -> Result<(File, OwnedHandle)> {

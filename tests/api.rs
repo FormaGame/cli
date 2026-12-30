@@ -234,7 +234,13 @@ fn reproducible_split_rejects_leaks() {
     }
     let path = root.join("package.toml");
     let manifest = fs::read_to_string(&path).unwrap();
+    for hidden in ["shared/private", "client/Server"] {
+        fs::create_dir_all(root.join(hidden)).unwrap();
+        fs::write(root.join(hidden).join("secret.lua"), "return 1").unwrap();
+    }
     for bad in [
+        manifest.replace("shared/common.lua", "shared/private/secret.lua"),
+        manifest.replace("client/main.lua", "client/Server/secret.lua"),
         manifest.replace("client/main.lua", "server/main.lua"),
         manifest.replace("ui/index.html", "server/config.toml"),
     ] {

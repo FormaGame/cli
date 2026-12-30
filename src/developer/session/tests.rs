@@ -687,3 +687,74 @@ mod unix {
         }
     }
 }
+
+#[test]
+fn exit_and_private_diagnostics() {
+    for (code, announced, clean) in [
+        (0, true, true),
+        (0, false, false),
+        (23, true, false),
+        (23, false, false),
+    ] {
+        assert_eq!(
+            classify_exit(Some(code), announced)
+                .unwrap_err()
+                .is::<Finished>(),
+            clean
+        );
+    }
+    assert!(!classify_exit(None, true).unwrap_err().is::<Finished>());
+    assert_eq!(safe_message("C:/private/key/token"), "");
+    assert_eq!(
+        safe_message("attempt to index a nil value (token=secret)"),
+        "Attempt to index a nil value."
+    );
+}
+
+#[test]
+fn diagnostic_locations_require_a_local_script() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    std::fs::create_dir(dir.join("client"))?;
+    std::fs::write(dir.join("client/main.lua"), "--")?;
+    assert_eq!(
+        local_location("error: client/main.lua:24: secret", dir).as_deref(),
+        Some("client/main.lua:24")
+    );
+    for raw in [
+        "C:/Users/me/client/main.lua:24:",
+        "client/../main.lua:2:",
+        "client/secret.lua:3:",
+        "client/main.lua:0:",
+    ] {
+        assert!(local_location(raw, dir).is_none());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn negotiated_diagnostics_allow_restored_generation_only_after_stop() -> Result<()> {
+    let (a, _other) = std::os::unix::net::UnixStream::pair()?;
+    let mut p = Peer::connect(a.try_clone()?, a, 2, true)?;
+    p.active = true;
+    p.subscribed = true;
+    p.resources.insert("demo.hello".into(), (1, "d".repeat(64)));
+    p.staged.insert("demo.hello".into(), "f".repeat(64));
+    let rows: Vec<Value> = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/ipc/diagnostics.exchange.json"
+    ))?;
+    for method in ["runtime.compatibility", "resource.error"] {
+        let frame = &rows
+            .iter()
+            .find(|r| r["frame"]["method"] == method)
+            .unwrap()["frame"];
+        p.event(frame)?;
+    }
+    let restored = json!({"method":"resource.started","body":{"resource":"demo.hello","generation":3,"checksum":"d".repeat(64)}});
+    assert!(p.event(&restored).is_err());
+    p.event(&json!({"method":"resource.stopped","body":{"resource":"demo.hello","generation":1,"state":"stopped"}}))?;
+    p.event(&restored)?;
+    assert_eq!(p.resources["demo.hello"].0, 3);
+    Ok(())
+}

@@ -224,11 +224,18 @@ pub fn report(json: bool, doctor: bool) -> Result<ExitCode> {
                 .into(),
         );
     } else {
-        add(
-            "sdk",
-            "warning",
-            "No SDK selected. Run forma sdk install".into(),
-        );
+        match sdk::unselected() {
+            Ok((state, note)) => add(
+                "sdk",
+                "warning",
+                format!("No SDK selected ({state}). {note}"),
+            ),
+            Err(_) => add(
+                "sdk",
+                "failed",
+                "SDK damaged or incompatible. Restore the verified 1.0.0 kit.".into(),
+            ),
+        }
     }
     add(
         "lua",
@@ -250,7 +257,7 @@ pub fn report(json: bool, doctor: bool) -> Result<ExitCode> {
             sdk::manifest::FINGERPRINT
         ),
     );
-    let client_diag = client::diagnosis();
+    let client_diag = client::diagnosis(json);
     match client_diag.summary {
         Ok(note) => add("client", "pass", note),
         Err(e) => add(

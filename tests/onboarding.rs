@@ -43,6 +43,8 @@ fn portable_offline_onboarding() {
     }
     let binary = Path::new(env!("CARGO_BIN_EXE_forma"));
     fs::copy(binary, root.join(binary.file_name().unwrap())).unwrap();
+    assert!(run(&root, &root, &["sdk", "info", "--json"]).contains("\"available\""));
+    assert!(run(&root, &root, &["sdk", "list"]).contains("available offline"));
     let mut first = cli(&root, &root)
         .args(["new", "my-game", "--offline"])
         .spawn()
@@ -105,4 +107,23 @@ fn portable_offline_onboarding() {
             .success()
     );
     assert_eq!(fs::read_to_string(edit).unwrap(), "custom");
+
+    fs::write(bundle.join("VERSION"), "broken").unwrap();
+    let out = cli(&root, &root)
+        .args(["sdk", "info", "--json"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()["ok"],
+        false
+    );
+    assert!(
+        !cli(&root, &game)
+            .args(["doctor", "--json"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
 }

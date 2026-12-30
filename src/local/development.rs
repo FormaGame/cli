@@ -7,25 +7,51 @@ fn experience() -> Result<Experience> {
     Experience::parse(&read_experience(file)?)
 }
 
+fn graph_changes(owner: &str, old: &Requirements, new: &Requirements) -> Result<()> {
+    for id in old.keys().chain(new.keys()) {
+        let change = match (old.get(id), new.get(id)) {
+            (None, Some(_)) => "added dependency",
+            (Some(_), None) => "removed dependency",
+            (Some(a), Some(b)) if a != b => "changed dependency range for",
+            _ => continue,
+        };
+        anyhow::bail!(
+            "[{owner}] {change} {id}. Restore the declaration to continue or stop dev, run forma install, then forma dev"
+        );
+    }
+    Ok(())
+}
+
 pub(crate) fn sources() -> Result<BTreeMap<String, PathBuf>> {
     let exp = experience()?;
     let lock = read_lock()?;
     ensure!(
-        lock.schema == 1 && lock.roots == exp.dependencies,
-        "install the experience first"
+        lock.schema == 1,
+        "unsupported lock. Review it before running forma install"
     );
+    graph_changes("experience", &lock.roots, &exp.dependencies)?;
+    for id in exp.sources.keys() {
+        ensure!(
+            lock.package.iter().any(|p| p.id == *id),
+            "[{id}] new local source. Stop dev, run forma install, then forma dev"
+        );
+    }
     let mut dirs = BTreeMap::new();
     let root = std::env::current_dir()?.canonicalize()?;
     for pin in lock.package {
         ensure!(
             binding_matches(&exp, &pin)?,
-            "source changed for {}",
+            "source changed for {}. Restore its binding or stop dev, run forma install, then forma dev",
             pin.id
         );
         if pin.source == "path"
             && let Some(path) = exp.sources.get(&pin.id)
         {
-            ensure!(*path == pin.origin, "source changed for {}", pin.id);
+            ensure!(
+                *path == pin.origin,
+                "source changed for {}. Restore its binding or stop dev, run forma install, then forma dev",
+                pin.id
+            );
             let path = Path::new(path);
             if path.is_dir() {
                 let full = path.canonicalize()?;
@@ -203,15 +229,32 @@ pub(crate) fn refresh(
     );
     let mut lock = read_lock()?;
     validate_layout(&lock)?;
+    let mut previous_manifests = BTreeMap::new();
     for pin in &lock.package {
         if pin.kind == "resource" {
             let path = Path::new("resources").join(&pin.id);
-            transaction::verify_installed(pin, &path).with_context(|| {
+            let installed = transaction::verify_installed(pin, &path).with_context(|| {
                 format!(
                     "missing or modified {}. Review forma repair --dry-run",
                     pin.id
                 )
             })?;
+            if expected.contains_key(&pin.id) {
+                previous_manifests.insert(
+                    pin.id.clone(),
+                    (
+                        installed.manifest().dependencies.clone(),
+                        installed.manifest().package.capabilities.clone(),
+                        crate::cache::digest(
+                            installed
+                                .entries()
+                                .find(|(n, _)| *n == "package.toml")
+                                .unwrap()
+                                .1,
+                        ),
+                    ),
+                );
+            }
         }
     }
     let mut tx = transaction::Stage::new()?;
@@ -225,11 +268,36 @@ pub(crate) fn refresh(
             .context("missing pin")?;
         let previous = &lock.package[i];
         let next = from_project(&project, &previous.origin, "path")?.pin;
-        verify_project(&project, previous, &lock)?;
+        ensure!(
+            next.version == previous.version,
+            "[{id}] version changed from {} to {}. Stop dev, review dependency ranges, run forma install, then forma dev",
+            previous.version,
+            next.version
+        );
+        if let Some((deps, caps, meta)) = previous_manifests.get(&id) {
+            let manifest = project.manifest();
+            graph_changes(&id, deps, &manifest.dependencies)?;
+            let requested = &manifest.package.capabilities;
+            if requested.iter().any(|c| !caps.contains(c)) {
+                anyhow::bail!(
+                    "[{id}] new permissions requested. Review capabilities, stop dev, run forma install and restart forma dev for native approval"
+                );
+            }
+            if next.checksum != previous.checksum
+                && project
+                    .entries()
+                    .any(|(n, b)| n == "package.toml" && crate::cache::digest(b) != *meta)
+            {
+                eprintln!("[{id}] Resource metadata changed");
+            }
+        }
+        verify_project(&project, previous, &lock).with_context(|| {
+            format!("[{id}] package graph changed. Stop dev, run forma install, then forma dev")
+        })?;
         if next.checksum == previous.checksum {
             continue;
         }
-        validate(&project)?;
+        validate(&project).map_err(|e| anyhow::anyhow!("[{id}] {e}"))?;
         if next.kind == "resource" {
             tx.install(&next, Some(previous), &project)?;
         }

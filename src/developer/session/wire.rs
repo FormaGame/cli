@@ -84,8 +84,10 @@ pub fn validate(x: &Value, version: u8, extra: bool, size: usize) -> Result<()> 
 #[cfg(any(windows, test))]
 pub fn read(mut r: impl Read) -> Result<Vec<u8>> {
     let mut prefix = [0; 4];
-    r.read_exact(&mut prefix)
+    r.read_exact(&mut prefix[..1])
         .context("developer session disconnected")?;
+    r.read_exact(&mut prefix[1..])
+        .context("truncated developer frame header")?;
     let n = u32::from_le_bytes(prefix) as usize;
     ensure!((1..=LIMIT).contains(&n), "invalid developer frame length");
     let mut bytes = vec![0; n];

@@ -51,6 +51,22 @@ Explicit `--client <id-or-path>`, saved `forma config set client`, `FORMA_CLIENT
 - **Changed binary checksums:** rebuilt binaries fail digest verification before launch and prompt re-registration with an updated receipt.
 - **Ordinary launch:** `forma run --client <path>` can launch an explicitly selected executable without opening a developer IPC session.
 
+## Rebuilt clients and shutdown
+
+The original built-in digests cover specific historical packages. Use the matching engineering receipt and its independently reviewed SHA-256 for the 06 and 07 builds and each subsequent rebuild. Never reuse the prior digest for a new executable. Register the same path again to retain its ID or use an explicit ID when replacing a moved installation.
+
+```powershell
+forma client register "C:\Forma\Windows" --receipt "C:\Evidence\client-shipping.json" --receipt-sha256 $ReviewedDigest
+forma client list
+forma client use $Id
+forma client info
+forma doctor
+```
+
+Choose the ID from the list. Selecting it clears an older saved client override. An explicit launch argument or FORMA_CLIENT can still override that default. Remove stale registrations with `forma client remove <id>`. This forgets the registration and leaves the binary alone.
+
+The reviewed IPC 2 game closes through a cancellation with the exact menu-exit message. The CLI requires an active authenticated session and confirms process exit code zero within ten seconds. A crash, unannounced disconnect, other cancellation, malformed frame or unverified exit is an error. A normal session stop leaves the game running. A dedicated shutdown reason would avoid depending on the native English message. No wire fields were added.
+
 ## Acceptance procedure (Windows)
 
 1. Extract the Windows engineering kit (`forma-framework-1.0.0-win64-internal`) to a fresh folder outside any project under a non-elevated account and verify `checksums.sha256`.
@@ -58,7 +74,7 @@ Explicit `--client <id-or-path>`, saved `forma config set client`, `FORMA_CLIENT
 3. Run `forma new my-game --offline` under a directory containing spaces and `ë`. Enter the project and run `forma doctor --json`. Require the exact SDK fingerprint, matching declarations, a verified standalone client (`"status": "pass"`), and a valid lock.
 4. Run `forma dev`. Windows launches the inner executable directly with `"-FormaExperience=<absolute path>"` and `"-FormaDev"` and a preconnected private named pipe as the sole inherited handle. Wait for `session.pending` (up to 90s startup, 120s consent window) and approve the project in Forma. Confirm matching nonzero generations and test `/hello`.
 5. Test denial (`consent`, `disabled`, `operator`), timeout (120s), and revocation (`disabled`, `folder`, `policy`, `grants`). Retry in a fresh session.
-6. Test the `FormaGame/packs` `fixtures/shop` two-resource experience (`demo.catalog` + `demo.shop`). Edit `demo.catalog`, verify one reload of `demo.catalog` with native reverse-dependency restart of `demo.shop`, verify syntax errors preserve installed files, and verify a refused reload rolls back disk and `forma.lock`.
+6. Test the `FormaGame/packs` `fixtures/shop` three-resource experience (`demo.hello`, `demo.catalog`, `demo.shop`). Edit `demo.catalog`, verify one reload of `demo.catalog` with native reverse-dependency restart of `demo.shop`, verify syntax errors preserve installed files, and verify a refused reload rolls back disk and `forma.lock`.
 7. Exercise Ctrl+C (`session.stop` leaves the game running), client exit, external `forma.lock` edits, and repeated launch.
 
 For an isolated Windows transport check without the Unreal game, run `cargo test --locked --test windows_pipe -- --required "C:\path\to\verified\sdk\1.0.0"` as a standard user. This registers a test executable via `forma client register` and launches it twice over the actual private inherited pipe. Real Unreal readiness, consent UI, and gameplay execution still require testing against the packaged Windows game.

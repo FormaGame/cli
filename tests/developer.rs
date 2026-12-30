@@ -682,3 +682,42 @@ fn trusted_client_registration_lifecycle_and_doctor_remediation() {
             .contains("forma client register")
     );
 }
+
+#[test]
+fn creator_actions_for_project_changes() {
+    let l = Lab::new();
+    assert!(
+        l.run(".", &["sdk", "info", "--json"], true)
+            .contains("\"missing\"")
+    );
+    l.world();
+    let original = l.read("world/forma.lock");
+    let manifest = l.read("hello/package.toml");
+    for (edit, note) in [
+        (
+            manifest.replace("version = \"1.0.0\"", "version = \"1.0.1\""),
+            "version changed",
+        ),
+        (
+            format!("{manifest}\n\"test.another\" = \"^1.0.0\"\n"),
+            "added dependency",
+        ),
+        (
+            manifest.replace("[\"commands\"]", "[\"commands\", \"log\"]"),
+            "new permissions",
+        ),
+    ] {
+        l.write("hello/package.toml", edit);
+        let out = l.run("world", &["dev", "--once"], false);
+        assert!(
+            out.contains(note) && out.contains("test.hello") && out.contains("forma install"),
+            "{out}"
+        );
+        assert_eq!(l.read("world/forma.lock"), original);
+    }
+    l.write("hello/package.toml", manifest);
+    l.run("world", &["dev", "--once"], true);
+    l.write("world/.forma/recovered-user/data", "preserve");
+    l.run("world", &["clean"], true);
+    assert_eq!(l.read("world/.forma/recovered-user/data"), "preserve");
+}

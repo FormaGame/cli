@@ -37,10 +37,15 @@ fn snapshot(dirs: &[PathBuf]) -> Result<Vec<(PathBuf, u64, SystemTime)>> {
             files.push((entry.into_path(), meta.len(), meta.modified()?));
         }
     }
+    for name in ["experience.toml", "forma.toml"] {
+        if let Ok(m) = std::fs::symlink_metadata(name) {
+            files.push((name.into(), m.len(), m.modified()?));
+        }
+    }
     files.sort_unstable();
     Ok(files)
 }
-fn guard() -> Result<std::fs::File> {
+pub(super) fn guard() -> Result<std::fs::File> {
     sdk::store::directory(Path::new(".forma"))?;
     let path = Path::new(".forma/dev.guard");
     sdk::store::safe(path)?;
@@ -93,6 +98,13 @@ fn reload_root<'a>(
 }
 fn start(path: Option<PathBuf>) -> Result<Option<Peer>> {
     let client = super::client::resolve(path)?;
+    println!(
+        "Client        {} · {} · IPC {} · {}",
+        client.id,
+        client.build,
+        client.ipc,
+        client.exe.display()
+    );
     #[cfg(windows)]
     {
         let (lock, resources) = development::snapshot()?;
@@ -108,6 +120,15 @@ fn start(path: Option<PathBuf>) -> Result<Option<Peer>> {
     }
 }
 pub fn run(once: bool, client: Option<PathBuf>, offline: bool, watch_only: bool) -> Result<()> {
+    match watch(once, client, offline, watch_only) {
+        Err(e) if e.is::<session::Finished>() => {
+            println!("{e}");
+            Ok(())
+        }
+        result => result,
+    }
+}
+fn watch(once: bool, client: Option<PathBuf>, offline: bool, watch_only: bool) -> Result<()> {
     development::validate_manifest()?;
     let _guard = guard()?;
     ctrlc::set_handler(|| STOP.store(true, Ordering::Relaxed))?;
@@ -154,6 +175,21 @@ pub fn run(once: bool, client: Option<PathBuf>, offline: bool, watch_only: bool)
     if once && client.is_none() {
         return Ok(());
     }
+    let cwd = std::env::current_dir()?;
+    println!(
+        "Experience    {}\nFramework     {}\nSDK           {}\nMode          {}",
+        cwd.file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .escape_default(),
+        sdk::manifest::VERSION,
+        sdk.as_ref().map_or("none", |v| v.version.as_str()),
+        if watch_only {
+            "Disk only"
+        } else {
+            "Standalone"
+        }
+    );
     let mut peer = if watch_only { None } else { start(client)? };
     if once {
         if let Some(p) = peer.as_mut() {
@@ -162,7 +198,15 @@ pub fn run(once: bool, client: Option<PathBuf>, offline: bool, watch_only: bool)
         return Ok(());
     }
     let mut expected = development::lock_digest()?;
-    println!("Watching {} editable sources", dirs.len());
+    println!(
+        "Watching for changes · {} editable sources · {}",
+        dirs.len(),
+        if peer.is_some() {
+            "live reload"
+        } else {
+            "disk refresh"
+        }
+    );
     while !STOP.load(Ordering::Relaxed) {
         sleep(Duration::from_millis(75));
         if let Some(p) = peer.as_mut() {
@@ -182,6 +226,7 @@ pub fn run(once: bool, client: Option<PathBuf>, offline: bool, watch_only: bool)
         }
         seen = next;
         let mut dependants = Vec::new();
+        let mut attempted = None;
         let mut uncertain = false;
         let result = development::refresh(&sources, validate, |changed, lock| {
             let digest = development::lock_digest()?;
@@ -198,6 +243,7 @@ pub fn run(once: bool, client: Option<PathBuf>, offline: bool, watch_only: bool)
                     pins.len() == changed.len(),
                     "bundle changes require a fresh launch"
                 );
+                attempted = Some(id.to_owned());
                 uncertain = true;
                 p.reload(id, pins, &digest)?;
                 uncertain = false;
@@ -213,7 +259,21 @@ pub fn run(once: bool, client: Option<PathBuf>, offline: bool, watch_only: bool)
             if uncertain && !e.is::<session::Rejected>() {
                 return Err(e);
             }
-            eprintln!("Refresh rejected. {e}");
+            if e.is::<session::Rejected>() {
+                eprintln!("{e}\nPrevious files restored.");
+                if let (Some(id), Some(peer)) = (attempted, peer.as_mut()) {
+                    let g = peer.inspect(&id).map_err(|error| {
+                        anyhow::anyhow!(
+                            "[{id}] Cannot verify runtime rollback. Restart forma dev. {error}"
+                        )
+                    })?;
+                    eprintln!(
+                        "[{id}] Previous checksum verified at generation {g}. Watching for changes."
+                    );
+                }
+            } else {
+                eprintln!("Refresh rejected. {e}\nWatching for changes.");
+            }
         } else if let Some(p) = peer.as_mut() {
             for id in dependants {
                 p.inspect(&id)?;

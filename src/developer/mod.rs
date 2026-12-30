@@ -1,5 +1,6 @@
 mod check;
 mod client;
+pub(crate) mod recovery;
 mod sdk;
 mod session;
 mod templates;
@@ -14,6 +15,11 @@ use templates::Template;
 
 #[derive(clap::Subcommand)]
 pub enum Action {
+    /// Inspect or remove verified obsolete reload data
+    Clean {
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Create a ready-to-run starter or choose a package template
     New {
         name: String,
@@ -101,6 +107,7 @@ fn launch(path: Option<PathBuf>, dry: bool, wait: bool) -> Result<()> {
 }
 pub fn run(action: Action, offline: bool) -> Result<ExitCode> {
     match action {
+        Action::Clean { dry_run } => recovery::clean(dry_run)?,
         Action::New {
             name,
             namespace: None,

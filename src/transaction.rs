@@ -21,7 +21,7 @@ fn directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn begin() -> Result<File> {
+pub(crate) fn lock() -> Result<File> {
     directory(Path::new(".forma"))?;
     ensure!(
         !Path::new(".forma/install.guard").is_symlink(),
@@ -35,6 +35,10 @@ pub fn begin() -> Result<File> {
     guard
         .try_lock()
         .context("another Forma operation is active")?;
+    Ok(guard)
+}
+pub fn begin() -> Result<File> {
+    let guard = lock()?;
     ensure!(
         !Path::new(ACTIVE).is_symlink(),
         "unsafe transaction directory"
@@ -152,13 +156,19 @@ impl Stage {
         self.finish(false)
     }
     pub fn finish(self, retain: bool) -> Result<()> {
-        self.confirm(retain, || Ok(()))
+        self.apply(retain, false, || Ok(()))
     }
     pub fn confirm(self, retain: bool, accept: impl FnOnce() -> Result<()>) -> Result<()> {
+        self.apply(retain, true, accept)
+    }
+    fn apply(self, retain: bool, track: bool, accept: impl FnOnce() -> Result<()>) -> Result<()> {
         if self.targets.is_empty() {
             return Ok(());
         }
         fs::write(self.temp.path().join("targets"), self.targets.join("\n"))?;
+        let digest = track
+            .then(|| crate::developer::recovery::fingerprint(self.temp.path()))
+            .transpose()?;
         let active = Path::new(ACTIVE);
         fs::rename(self.temp.path(), active)?;
         let result = (|| -> Result<()> {
@@ -171,7 +181,12 @@ impl Stage {
             Ok(())
         })();
         if let Err(err) = result {
-            rollback(active).context("rollback pending, retry forma install")?;
+            let recovered = rollback(active).context("rollback pending, retry forma install")?;
+            if let Some(hash) = digest
+                && let Err(e) = crate::developer::recovery::retain(&recovered, &hash)
+            {
+                eprintln!("Recovery cleanup skipped. {e}");
+            }
             return Err(err);
         }
         if retain {
@@ -196,7 +211,7 @@ fn swap(active: &Path, target: &Path) -> Result<()> {
     Ok(())
 }
 
-fn rollback(active: &Path) -> Result<()> {
+fn rollback(active: &Path) -> Result<PathBuf> {
     // Validate the whole journal before the first rename. Never traverse a
     // redirected backup or staging directory during crash recovery.
     let journal = active.join("targets");
@@ -277,8 +292,9 @@ fn rollback(active: &Path) -> Result<()> {
         .prefix("recovered-")
         .tempdir_in(active.parent().unwrap())?;
     fs::rename(active, recovered.path().join("rolled-back"))?;
-    eprintln!("Recovered files retained at {}", recovered.keep().display());
-    Ok(())
+    let dir = recovered.keep();
+    eprintln!("Recovery location {}", dir.display());
+    Ok(dir)
 }
 
 #[test]
@@ -286,12 +302,14 @@ fn rejected_reload_restores_installed_tree_and_lock() -> Result<()> {
     // Only the isolated child runs the relative-path transaction.
     if std::env::var_os("FORMA_TRANSACTION_CHILD").is_none() {
         let tmp = tempfile::tempdir()?;
+        let tempfile_profile = tempfile::tempdir()?;
         let status = std::process::Command::new(std::env::current_exe()?)
             .args([
                 "--exact",
                 "transaction::rejected_reload_restores_installed_tree_and_lock",
             ])
             .current_dir(tmp.path())
+            .env("FORMA_DATA_DIR", tempfile_profile.path())
             .env("FORMA_TRANSACTION_CHILD", "1")
             .status()?;
         ensure!(status.success(), "transaction test failed");
@@ -302,25 +320,45 @@ fn rejected_reload_restores_installed_tree_and_lock() -> Result<()> {
     fs::write("resources/demo.hello/main.lua", "previous")?;
     fs::File::create_new("forma.lock")?.write_all(b"previous")?;
     use std::io::Write;
-    let _guard = begin()?;
-    let mut tx = Stage::new()?;
-    let dir = tx.temp.path().join("new/resources/demo.hello");
-    fs::create_dir(&dir)?;
-    fs::write(dir.join("main.lua"), "next")?;
-    tx.targets.push("resources/demo.hello".into());
-    tx.write("forma.lock", "next")?;
-    let err = tx
-        .confirm(false, || {
-            assert_eq!(fs::read_to_string("forma.lock")?, "next");
-            assert_eq!(fs::read_to_string("resources/demo.hello/main.lua")?, "next");
-            anyhow::bail!("reload_failed")
-        })
-        .unwrap_err();
-    assert_eq!(err.to_string(), "reload_failed");
-    assert_eq!(fs::read_to_string("forma.lock")?, "previous");
-    assert_eq!(
-        fs::read_to_string("resources/demo.hello/main.lua")?,
-        "previous"
-    );
+    fs::write("experience.toml", "schema = 1\n")?;
+    fs::create_dir(".forma")?;
+    fs::create_dir(".forma/recovered-user")?;
+    fs::write(".forma/recovered-user/notes", "keep")?;
+    for _ in 0..4 {
+        let _guard = begin()?;
+        let mut tx = Stage::new()?;
+        let dir = tx.temp.path().join("new/resources/demo.hello");
+        fs::create_dir(&dir)?;
+        fs::write(dir.join("main.lua"), "next")?;
+        tx.targets.push("resources/demo.hello".into());
+        tx.write("forma.lock", "next")?;
+        let err = tx
+            .confirm(false, || {
+                assert_eq!(fs::read_to_string("forma.lock")?, "next");
+                assert_eq!(fs::read_to_string("resources/demo.hello/main.lua")?, "next");
+                anyhow::bail!("reload_failed")
+            })
+            .unwrap_err();
+        assert_eq!(err.to_string(), "reload_failed");
+        assert_eq!(fs::read_to_string("forma.lock")?, "previous");
+        assert_eq!(
+            fs::read_to_string("resources/demo.hello/main.lua")?,
+            "previous"
+        );
+        assert!(crate::developer::recovery::clean(false).is_err());
+    }
+    let count = || {
+        fs::read_dir(".forma")
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("recovered-"))
+            .count()
+    };
+    assert_eq!(count(), 2);
+    crate::developer::recovery::clean(true)?;
+    assert_eq!(count(), 2);
+    crate::developer::recovery::clean(false)?;
+    assert_eq!(count(), 1);
+    assert_eq!(fs::read_to_string(".forma/recovered-user/notes")?, "keep");
     Ok(())
 }

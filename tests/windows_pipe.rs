@@ -324,7 +324,8 @@ mod win {
         );
 
         let child_log = root.join("child-diag.log");
-        for attempt in 1..=2 {
+        for attempt in 1..=5 {
+            fs::write(game.join(".test-scenario"), attempt.to_string()).unwrap();
             let _ = fs::remove_file(&child_log);
             if attempt == 1 {
                 log_line(
@@ -359,6 +360,21 @@ mod win {
             if err.contains("without elevation") && !required {
                 log_line("blocked on elevated account; run as a standard user");
                 return;
+            }
+            if attempt >= 4 {
+                assert!(
+                    !out.status.success(),
+                    "unexpected success on launch {attempt}"
+                );
+                assert!(
+                    err.contains(if attempt == 4 {
+                        "0x00000017"
+                    } else {
+                        "without a shutdown notification"
+                    }),
+                    "{err}"
+                );
+                continue;
             }
             assert!(
                 out.status.success(),
@@ -495,6 +511,18 @@ mod win {
             if i == 0 {
                 assert_eq!(frame["body"]["lock"], lock, "{stage}: lock digest mismatch");
             }
+            let scenario = fs::read_to_string(".test-scenario").unwrap();
+            if i == 2 && scenario == "5" {
+                return;
+            }
+            let (resp, body) = if i == 2 && matches!(scenario.as_str(), "3" | "4") {
+                (
+                    "session.failure",
+                    json!({"code":"cancelled","message":"The game ends."}),
+                )
+            } else {
+                (resp, body)
+            };
             let mut b = serde_json::to_vec(
                 &json!({"v":2,"session":frame["session"],"seq":i+1,"method":resp,"body":body}),
             )
@@ -502,6 +530,9 @@ mod win {
             transfer(h, &mut (b.len() as u32).to_le_bytes(), true, stage);
             transfer(h, &mut b, true, stage);
             log_line(&format!("{stage}: sent {resp}"));
+            if i == 2 && scenario == "4" {
+                std::process::exit(23)
+            }
         }
         std::thread::sleep(std::time::Duration::from_millis(300));
         log_line("Child stage 13 ok: clean exit");

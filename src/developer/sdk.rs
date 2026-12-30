@@ -232,6 +232,41 @@ pub(super) fn current() -> Result<Option<Sdk>> {
         .map(|v| s.load(&v))
         .transpose()
 }
+fn bundle_path() -> Result<PathBuf> {
+    Ok(env::current_exe()?
+        .parent()
+        .context("missing CLI parent")?
+        .join("sdk/1.0.0"))
+}
+
+pub(super) fn unselected() -> Result<(&'static str, &'static str)> {
+    let s = open()?;
+    if s.config.installations.contains_key(VERSION) {
+        s.load(VERSION)?;
+        return Ok((
+            "installed",
+            "SDK 1.0.0 installed. Select it with forma sdk use 1.0.0.",
+        ));
+    }
+    availability()
+}
+fn availability() -> Result<(&'static str, &'static str)> {
+    let path = bundle_path()?;
+    if store::safe(&path)? {
+        Sdk::load(&path)
+            .context("Bundled SDK unavailable. Restore the verified kit in a new directory")?;
+        archive::verify_tree(&path)?;
+        Ok((
+            "available",
+            "Bundled SDK 1.0.0 available offline. Run forma new my-game or forma sdk install.",
+        ))
+    } else {
+        Ok((
+            "missing",
+            "Run forma sdk install or create a project with forma new my-game.",
+        ))
+    }
+}
 fn ensure_install(
     s: &mut Store,
     offline: bool,
@@ -254,10 +289,7 @@ fn ensure_install(
         return Ok(VERSION.into());
     }
     // Portable engineering kit: never use CWD or a project-supplied path.
-    let bundled = env::current_exe()?
-        .parent()
-        .context("missing CLI parent")?
-        .join("sdk/1.0.0");
+    let bundled = bundle_path()?;
     if store::safe(&bundled)? {
         archive::verify_tree(&bundled)?;
         register(s, bundled)
@@ -302,10 +334,40 @@ pub(super) fn required(offline: bool) -> Result<Sdk> {
 }
 pub fn run(args: Args, offline: bool) -> Result<()> {
     let result = execute(args.action, offline, args.json);
-    if args.json && result.is_err() {
+    if args.json
+        && let Err(err) = &result
+    {
+        let detail = format!("{err:#}");
+        let state = if [
+            "incompatible",
+            "requires SDK",
+            "contract mismatch",
+            "Framework ranges",
+        ]
+        .iter()
+        .any(|v| detail.contains(v))
+        {
+            "incompatible"
+        } else if detail.contains("SDK not installed") {
+            "missing"
+        } else if [
+            "damaged",
+            "missing SDK",
+            "Bundled SDK",
+            "invalid sdks.json",
+            "SDK contents",
+            "fingerprint mismatch",
+        ]
+        .iter()
+        .any(|v| detail.contains(v))
+        {
+            "damaged"
+        } else {
+            "error"
+        };
         println!(
             "{}",
-            json!({"schema":1,"ok":false,"error":"SDK operation failed. Retry without --json for details"})
+            json!({"schema":1,"ok":false,"state":state,"error":"SDK operation failed. Retry without --json for details"})
         );
     }
     if args.verbose {
@@ -384,6 +446,7 @@ fn execute(action: Action, offline: bool, json: bool) -> Result<()> {
                 }
             } else {
                 for (v, p) in &s.config.installations {
+                    s.load(v)?;
                     let source = if s.config.official.contains_key(v) {
                         "official"
                     } else {
@@ -399,7 +462,13 @@ fn execute(action: Action, offline: bool, json: bool) -> Result<()> {
                 }
             }
             if entries.is_empty() {
-                lines.push("No SDKs found. Run forma sdk install".into());
+                if available {
+                    lines.push("No compatible published SDK found.".into());
+                } else {
+                    let (state, note) = availability()?;
+                    output["state"] = json!(state);
+                    lines.push(note.into());
+                }
             }
             output["releases"] = json!(entries);
         }
@@ -412,6 +481,21 @@ fn execute(action: Action, offline: bool, json: bool) -> Result<()> {
         Action::Remove { version } => {
             s.remove(&version)?;
             lines.push(format!("Removed SDK registration {version}"));
+        }
+        Action::Info if pin()?.is_none() && s.config.selected.is_none() => {
+            let (state, note) = if s.config.installations.contains_key(VERSION) {
+                s.load(VERSION)?;
+                (
+                    "installed",
+                    "SDK 1.0.0 installed. Select it with forma sdk use 1.0.0.",
+                )
+            } else {
+                availability()?
+            };
+            output["state"] = json!(state);
+            output["sdk"] = json!(null);
+            output["guidance"] = json!(note);
+            lines.push(format!("No Forma SDK is currently selected.\n{note}"));
         }
         Action::Info | Action::Link => {
             ensure!(
@@ -430,6 +514,7 @@ fn execute(action: Action, offline: bool, json: bool) -> Result<()> {
     }
     if let Some(v) = show {
         let sdk = s.load(&v)?;
+        output["state"] = json!("selected");
         output["sdk"] = sdk.info();
         lines.push(format!(
             "Forma SDK {v} · Contract {} · Lua 5.4\n{} · {} · runtime target {} (native availability unverified)",
