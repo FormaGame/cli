@@ -21,6 +21,11 @@ use std::{
 pub static STOP: AtomicBool = AtomicBool::new(false);
 pub const PROFILE: &str = "diagnostics.v2.1";
 pub const SCHEMA: &str = "6fcc07d8f2fe2e3d369da3150b95b19f043105e7f1f1f47f4fefcafe45d7e50d";
+#[cfg(any(windows, test))]
+const HELLO_TIMEOUT_SECS: u64 = 90;
+#[cfg(any(windows, test))]
+const PENDING_SLACK_SECS: u64 = 10;
+const RELOAD_TIMEOUT_SECS: u64 = 35;
 pub struct Peer {
     name: String,
     version: u8,
@@ -48,6 +53,44 @@ fn random() -> Result<String> {
         .map_err(|_| anyhow::anyhow!("session randomness unavailable"))?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
+fn failure_guidance(code: &str) -> &'static str {
+    match code {
+        "incompatible" => "game contract differs; update Forma or the CLI",
+        "wrong_experience" => "installed forma.lock changed; restart forma dev",
+        "integrity" => "installed files differ from forma.lock; run forma repair",
+        "not_found" => "game started without an experience or resource is missing",
+        "cancelled" => "game exited before the developer session completed",
+        "unsupported_version" => "game does not support the requested developer protocol version",
+        "unauthorized" => "enable Developer Mode and approve the folder in Forma",
+        "stale" => "resource generation or lockfile changed; re-inspect and retry",
+        "busy" => "another reload is already in progress",
+        "denied" => "developer access or capability grant was denied",
+        "timeout" => "game operation timed out",
+        "restart_required" => "resource graph changed; restart forma dev",
+        _ => "inspect the game log for local details",
+    }
+}
+
+#[cfg(any(windows, test))]
+fn denied_guidance(reason: &str) -> &'static str {
+    match reason {
+        "consent" => "project approval was declined in Forma; run forma dev again to re-prompt",
+        "disabled" => "Developer Mode is off; turn it on in Forma Privacy & safety settings",
+        "operator" => "operator policy files are invalid; inspect the game log",
+        _ => "native consent denied",
+    }
+}
+
+fn revoked_guidance(reason: &str) -> &'static str {
+    match reason {
+        "disabled" => "Developer Mode was turned off in Forma",
+        "folder" => "folder approval was revoked in Forma",
+        "policy" => "operator policy changed in Forma",
+        "grants" => "package capability grants changed in Forma",
+        _ => "developer access was revoked by Forma",
+    }
+}
+
 /// Free-form peer text is private. Only show reviewed literals and structured locations.
 fn diagnostic(body: &Value) {
     let code = body["code"]
@@ -58,14 +101,22 @@ fn diagnostic(body: &Value) {
                 "dependency_failed"
                     | "callback_error"
                     | "error"
-                    | "reload_failed"
+                    | "unsupported_version"
+                    | "unauthorized"
+                    | "invalid_request"
+                    | "wrong_experience"
+                    | "not_found"
+                    | "incompatible"
                     | "integrity"
                     | "stale"
+                    | "busy"
                     | "denied"
-                    | "incompatible"
-                    | "unauthorized"
                     | "timeout"
+                    | "cancelled"
+                    | "already_committed"
+                    | "reload_failed"
                     | "restart_required"
+                    | "internal"
             )
         })
         .unwrap_or("diagnostic");
@@ -179,10 +230,18 @@ impl Peer {
         match method {
             "session.failure" | "experience.failed" | "session.rejected" => {
                 diagnostic(b);
-                bail!("developer session failed during {method}")
+                let code = b["code"].as_str().unwrap_or("internal");
+                bail!(
+                    "developer session failed during {method} ({code}): {}",
+                    failure_guidance(code)
+                )
             }
             "session.revoked" | "session.closed" => {
-                bail!("developer access closed ({})", b["reason"])
+                let reason = b["reason"].as_str().unwrap_or("unknown");
+                bail!(
+                    "developer access closed ({reason}): {}",
+                    revoked_guidance(reason)
+                )
             }
             _ => ensure!(self.active, "unexpected frame before session ready"),
         }
@@ -338,7 +397,8 @@ impl Peer {
                 return Ok(frame);
             }
             ensure!(
-                request != "session.stop",
+                request != "session.stop"
+                    || matches!(m, "session.revoked" | "session.failure" | "session.closed"),
                 "unexpected frame during shutdown"
             );
             self.event(&frame)?;
@@ -404,7 +464,7 @@ impl Peer {
             let mut f = self.wait(
                 "session.hello",
                 &["session.ready", "session.pending", "session.denied"],
-                5,
+                HELLO_TIMEOUT_SECS,
             )?;
             if f["method"] == "session.pending" {
                 eprintln!("Pending native consent. Review the requested packages in Forma.");
@@ -418,7 +478,20 @@ impl Peer {
                     eprintln!("{id} requests {}", p["capabilities"]);
                 }
                 ensure!(seen.len() == ids.len(), "incomplete consent resource list");
-                f = self.wait("session.hello", &terminal, 120)?;
+                let deadline_secs =
+                    f["body"]["deadlineMs"].as_u64().unwrap_or(120_000) / 1000 + PENDING_SLACK_SECS;
+                f = self.wait("session.hello", &terminal, deadline_secs)?;
+            }
+            if f["method"] == "session.denied" {
+                let reason = f["body"]["reason"].as_str().unwrap_or("consent");
+                bail!(
+                    "native consent denied ({reason}): {}",
+                    denied_guidance(reason)
+                );
+            }
+            if f["method"] == "session.timeout" {
+                let after = f["body"]["afterMs"].as_u64().unwrap_or(120_000) / 1000;
+                bail!("native consent timed out after {after}s: nobody answered in Forma");
             }
             ensure!(
                 f["method"] == "session.ready",
@@ -430,7 +503,7 @@ impl Peer {
                 "native contract or forma.lock mismatch"
             );
         } else {
-            let hello = self.wait("session.hello", &[], 5)?;
+            let hello = self.wait("session.hello", &[], HELLO_TIMEOUT_SECS)?;
             ensure!(
                 hello["selected"] == 1 && hello["runtime"] == VERSION,
                 "incompatible prior peer"
@@ -480,7 +553,7 @@ impl Peer {
         let response = self.wait(
             "resource.reload",
             &["resource.reloaded", "resource.failed"],
-            30,
+            RELOAD_TIMEOUT_SECS,
         );
         let staged = std::mem::take(&mut self.staged);
         let f = response?;

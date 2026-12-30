@@ -29,6 +29,57 @@ fn schemas_and_transcripts() -> Result<()> {
         crate::cache::digest(include_bytes!("diagnostics.schema.json")),
         SCHEMA
     );
+    for (name, bytes, expected) in [
+        (
+            "message.schema.json",
+            include_bytes!("message.schema.json").as_slice(),
+            "2e353ab971233f195f3e02dedb8883902b001b2ec1d69e82932e260dfb3f538b",
+        ),
+        (
+            "consent.schema.json",
+            include_bytes!("consent.schema.json").as_slice(),
+            "a80e39f5be1ce2b36933b53d531c49c9d383ee9c1f5f0df54c62594336c2ffc2",
+        ),
+        (
+            "diagnostics.schema.json",
+            include_bytes!("diagnostics.schema.json").as_slice(),
+            SCHEMA,
+        ),
+        (
+            "tests/fixtures/ipc/exchange.json",
+            include_bytes!("../../../tests/fixtures/ipc/exchange.json").as_slice(),
+            "53eb02f3891a818059706fe0e11403fd1c88bf524042dba0443a2f10ba1c6976",
+        ),
+        (
+            "tests/fixtures/ipc/consent.json",
+            include_bytes!("../../../tests/fixtures/ipc/consent.json").as_slice(),
+            "58f8042690d93d0cc2d0e96ed7dee7ebd0fd3c92c99d7cbb3e7642e15881d260",
+        ),
+        (
+            "tests/fixtures/ipc/diagnostics.exchange.json",
+            include_bytes!("../../../tests/fixtures/ipc/diagnostics.exchange.json").as_slice(),
+            "2b06da5a6d1d7cf59b087213adb6f45bbf9bd9a5d22882a70ffa047613c6439d",
+        ),
+    ] {
+        assert!(
+            !bytes.contains(&b'\r'),
+            "{name} must retain canonical LF line endings"
+        );
+        assert_eq!(
+            crate::cache::digest(bytes),
+            expected,
+            "{name} checksum drifted from reviewed SDK LF fixture"
+        );
+    }
+    let attrs = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".gitattributes"),
+    )?;
+    assert!(
+        attrs
+            .lines()
+            .any(|line| line.split_whitespace().eq(["*.json", "text", "eol=lf"])),
+        ".gitattributes must enforce canonical LF line endings for *.json"
+    );
     Ok(())
 }
 #[test]
@@ -246,5 +297,393 @@ mod unix {
         peer.stop()?;
         worker.join().unwrap();
         Ok(())
+    }
+
+    #[test]
+    fn ipc2_pending_outcomes_and_native_failures() {
+        // Immediate session.ready (already approved folder)
+        {
+            let (mut client, mut p) = pair();
+            let task = thread::spawn(move || {
+                let hello = recv(&mut p);
+                let s = &hello["session"];
+                reply(
+                    &mut p,
+                    s,
+                    1,
+                    "session.ready",
+                    json!({"selected":2,"contract":VERSION,"lock":"a".repeat(64)}),
+                );
+                assert_eq!(recv(&mut p)["method"], "resource.inspect");
+                reply(
+                    &mut p,
+                    s,
+                    2,
+                    "resource.inspected",
+                    json!({"resource":"demo.hello","generation":1,"checksum":"b".repeat(64)}),
+                );
+                assert_eq!(recv(&mut p)["method"], "session.stop");
+                reply(&mut p, s, 3, "session.stopped", json!({}));
+            });
+            client.start(&"a".repeat(64), pins()).unwrap();
+            client.stop().unwrap();
+            task.join().unwrap();
+        }
+
+        // Pending -> timeout, pending -> denied(consent|disabled|operator), immediate session.failure
+        for (mode, expected_substr) in [
+            ("pending_timeout", "timed out after 120s"),
+            ("pending_denied_consent", "declined"),
+            ("pending_denied_disabled", "Developer Mode"),
+            ("pending_denied_operator", "operator policy"),
+            ("failure_incompatible", "incompatible"),
+            ("failure_wrong_experience", "wrong_experience"),
+            ("failure_integrity", "forma repair"),
+            ("failure_cancelled", "cancelled"),
+        ] {
+            let (mut client, mut p) = pair();
+            let task = thread::spawn(move || {
+                let hello = recv(&mut p);
+                let s = &hello["session"];
+                if mode.starts_with("pending_") {
+                    reply(
+                        &mut p,
+                        s,
+                        1,
+                        "session.pending",
+                        json!({"deadlineMs":120000,"packages":[{"resource":"demo.hello","capabilities":["commands"]}]}),
+                    );
+                    match mode {
+                        "pending_timeout" => {
+                            reply(&mut p, s, 2, "session.timeout", json!({"afterMs":120000}))
+                        }
+                        "pending_denied_consent" => {
+                            reply(&mut p, s, 2, "session.denied", json!({"reason":"consent"}))
+                        }
+                        "pending_denied_disabled" => {
+                            reply(&mut p, s, 2, "session.denied", json!({"reason":"disabled"}))
+                        }
+                        "pending_denied_operator" => {
+                            reply(&mut p, s, 2, "session.denied", json!({"reason":"operator"}))
+                        }
+                        _ => unreachable!(),
+                    }
+                } else {
+                    let code = mode.strip_prefix("failure_").unwrap();
+                    reply(
+                        &mut p,
+                        s,
+                        1,
+                        "session.failure",
+                        json!({"code":code,"message":"private native detail"}),
+                    );
+                }
+            });
+            let err = client.start(&"a".repeat(64), pins()).unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                msg.contains(expected_substr) && !msg.contains("private native detail"),
+                "mode={mode} msg={msg}"
+            );
+            task.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn ipc2_shop_dependency_reload_rollback_generation_and_revocation() -> Result<()> {
+        let cat_old = "1".repeat(64);
+        let cat_new = "2".repeat(64);
+        let shop_sum = "3".repeat(64);
+        let lock_old = "a".repeat(64);
+        let lock_new = "b".repeat(64);
+        let resources = BTreeMap::from([
+            ("demo.catalog".into(), cat_old.clone()),
+            ("demo.shop".into(), shop_sum.clone()),
+        ]);
+
+        let (mut client, mut p) = pair();
+        let (co, cn, ss, lo, ln) = (
+            cat_old.clone(),
+            cat_new.clone(),
+            shop_sum.clone(),
+            lock_old.clone(),
+            lock_new.clone(),
+        );
+        let task = thread::spawn(move || {
+            let hello = recv(&mut p);
+            let s = &hello["session"];
+            reply(
+                &mut p,
+                s,
+                1,
+                "session.ready",
+                json!({"selected":2,"contract":VERSION,"lock":lo}),
+            );
+            // Initial inspect of both resources in sorted BTreeMap order
+            assert_eq!(recv(&mut p)["body"]["resource"], "demo.catalog");
+            reply(
+                &mut p,
+                s,
+                2,
+                "resource.inspected",
+                json!({"resource":"demo.catalog","generation":1,"checksum":co}),
+            );
+            assert_eq!(recv(&mut p)["body"]["resource"], "demo.shop");
+            reply(
+                &mut p,
+                s,
+                3,
+                "resource.inspected",
+                json!({"resource":"demo.shop","generation":1,"checksum":ss}),
+            );
+
+            // First reload attempt fails; native rolls back old version (bumping gen 1 -> 2)
+            assert_eq!(recv(&mut p)["method"], "resource.inspect");
+            reply(
+                &mut p,
+                s,
+                4,
+                "resource.inspected",
+                json!({"resource":"demo.catalog","generation":1,"checksum":co}),
+            );
+            let r1 = recv(&mut p);
+            assert_eq!(r1["method"], "resource.reload");
+            assert_eq!(r1["body"]["generation"], 1);
+            reply(
+                &mut p,
+                s,
+                5,
+                "resource.failed",
+                json!({"code":"reload_failed","message":"startup error"}),
+            );
+
+            // Second reload re-inspects (sees bumped rollback gen 2 with old checksum), then succeeds at gen 3
+            assert_eq!(recv(&mut p)["method"], "resource.inspect");
+            reply(
+                &mut p,
+                s,
+                6,
+                "resource.inspected",
+                json!({"resource":"demo.catalog","generation":2,"checksum":co}),
+            );
+            let r2 = recv(&mut p);
+            assert_eq!(r2["method"], "resource.reload");
+            assert_eq!(
+                r2["body"],
+                json!({"resource":"demo.catalog","generation":2,"checksum":cn,"lock":ln})
+            );
+            reply(
+                &mut p,
+                s,
+                7,
+                "resource.reloaded",
+                json!({"resource":"demo.catalog","generation":3,"checksum":cn}),
+            );
+
+            // Reverse-dependency inspect of demo.shop sees generation bumped to 2
+            let dep_insp = recv(&mut p);
+            assert_eq!(dep_insp["method"], "resource.inspect");
+            assert_eq!(dep_insp["body"]["resource"], "demo.shop");
+            reply(
+                &mut p,
+                s,
+                8,
+                "resource.inspected",
+                json!({"resource":"demo.shop","generation":2,"checksum":ss}),
+            );
+
+            // Runtime then revokes session (Developer Mode disabled) while CLI idles
+            reply(
+                &mut p,
+                s,
+                9,
+                "session.revoked",
+                json!({"reason":"disabled"}),
+            );
+        });
+
+        client.start(&lock_old, resources)?;
+        let fail = client
+            .reload(
+                "demo.catalog",
+                BTreeMap::from([("demo.catalog".into(), cat_new.clone())]),
+                &lock_new,
+            )
+            .unwrap_err();
+        assert!(fail.is::<Rejected>());
+        client.reload(
+            "demo.catalog",
+            BTreeMap::from([("demo.catalog".into(), cat_new.clone())]),
+            &lock_new,
+        )?;
+        assert_eq!(client.inspect("demo.shop")?, 2);
+
+        // Wait briefly for the revocation frame to arrive and verify idle() reports it cleanly
+        let mut revoked = None;
+        for _ in 0..50 {
+            match client.idle() {
+                Ok(()) => thread::sleep(Duration::from_millis(10)),
+                Err(e) => {
+                    revoked = Some(e);
+                    break;
+                }
+            }
+        }
+        let msg = revoked.expect("expected revocation").to_string();
+        assert!(
+            msg.contains("disabled") && msg.contains("Developer Mode"),
+            "{msg}"
+        );
+        task.join().unwrap();
+        Ok(())
+    }
+
+    #[test]
+    fn ipc2_base_rejects_unnegotiated_diagnostics_and_generation_regression() {
+        // Base IPC 2 (extra == false) rejects unnegotiated diagnostics.v2.1 frames
+        {
+            let (mut client, mut p) = pair();
+            let task = thread::spawn(move || {
+                let hello = recv(&mut p);
+                let s = &hello["session"];
+                reply(
+                    &mut p,
+                    s,
+                    1,
+                    "session.ready",
+                    json!({"selected":2,"contract":VERSION,"lock":"a".repeat(64)}),
+                );
+                assert_eq!(recv(&mut p)["method"], "resource.inspect");
+                reply(
+                    &mut p,
+                    s,
+                    2,
+                    "resource.inspected",
+                    json!({"resource":"demo.hello","generation":2,"checksum":"b".repeat(64)}),
+                );
+                // Send unnegotiated diagnostics log frame on base IPC 2 stream
+                reply(
+                    &mut p,
+                    s,
+                    3,
+                    "resource.log",
+                    json!({"resource":"demo.hello","generation":2,"level":"info","message":"Ready","dropped":0}),
+                );
+            });
+            client.start(&"a".repeat(64), pins()).unwrap();
+            let mut rejected = false;
+            for _ in 0..50 {
+                if client.idle().is_err() {
+                    rejected = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                rejected,
+                "base IPC 2 must reject unnegotiated diagnostics frames"
+            );
+            task.join().unwrap();
+        }
+
+        // Generation regression on reload (generation <= previous) is rejected
+        {
+            let (mut client, mut p) = pair();
+            let task = thread::spawn(move || {
+                let hello = recv(&mut p);
+                let s = &hello["session"];
+                reply(
+                    &mut p,
+                    s,
+                    1,
+                    "session.ready",
+                    json!({"selected":2,"contract":VERSION,"lock":"a".repeat(64)}),
+                );
+                assert_eq!(recv(&mut p)["method"], "resource.inspect");
+                reply(
+                    &mut p,
+                    s,
+                    2,
+                    "resource.inspected",
+                    json!({"resource":"demo.hello","generation":5,"checksum":"b".repeat(64)}),
+                );
+                assert_eq!(recv(&mut p)["method"], "resource.inspect");
+                reply(
+                    &mut p,
+                    s,
+                    3,
+                    "resource.inspected",
+                    json!({"resource":"demo.hello","generation":5,"checksum":"b".repeat(64)}),
+                );
+                assert_eq!(recv(&mut p)["method"], "resource.reload");
+                reply(
+                    &mut p,
+                    s,
+                    4,
+                    "resource.reloaded",
+                    json!({"resource":"demo.hello","generation":5,"checksum":"c".repeat(64)}),
+                );
+            });
+            client.start(&"a".repeat(64), pins()).unwrap();
+            assert!(
+                client
+                    .reload(
+                        "demo.hello",
+                        BTreeMap::from([("demo.hello".into(), "c".repeat(64))]),
+                        &"d".repeat(64),
+                    )
+                    .is_err()
+            );
+            task.join().unwrap();
+        }
+
+        // Negotiated diagnostics.v2.1 (extra == true) completes full subscription + compatibility + events
+        {
+            let (a, mut b) = UnixStream::pair().unwrap();
+            let mut client = Peer::connect(a.try_clone().unwrap(), a, 2, true).unwrap();
+            let task = thread::spawn(move || {
+                let hello = recv(&mut b);
+                let s = &hello["session"];
+                reply(
+                    &mut b,
+                    s,
+                    1,
+                    "session.ready",
+                    json!({"selected":2,"contract":VERSION,"lock":"a".repeat(64)}),
+                );
+                let sub = recv(&mut b);
+                assert_eq!(sub["method"], "logs.subscribe");
+                reply(&mut b, s, 2, "logs.subscribe", json!({"accepted":true}));
+                reply(
+                    &mut b,
+                    s,
+                    3,
+                    "runtime.compatibility",
+                    json!({"runtime":VERSION,"contract":VERSION,"engine":"5.8.4","role":"standalone","features":["core"],"fingerprint":FINGERPRINT}),
+                );
+                assert_eq!(recv(&mut b)["method"], "resource.inspect");
+                reply(
+                    &mut b,
+                    s,
+                    4,
+                    "resource.inspected",
+                    json!({"resource":"demo.hello","generation":1,"checksum":"b".repeat(64)}),
+                );
+                reply(
+                    &mut b,
+                    s,
+                    5,
+                    "resource.log",
+                    json!({"resource":"demo.hello","generation":1,"level":"info","message":"Ready","dropped":0}),
+                );
+                assert_eq!(recv(&mut b)["method"], "session.stop");
+                reply(&mut b, s, 6, "session.stopped", json!({}));
+            });
+            client.start(&"a".repeat(64), pins()).unwrap();
+            thread::sleep(Duration::from_millis(50));
+            client.idle().unwrap();
+            client.stop().unwrap();
+            task.join().unwrap();
+        }
     }
 }

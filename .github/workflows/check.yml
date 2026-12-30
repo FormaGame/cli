@@ -66,12 +66,198 @@ jobs:
           } finally {
             Remove-LocalUser -SID $account.SID
           }
-      - if: runner.os == 'Windows'
-        shell: pwsh
+      - name: Assemble and verify Windows engineering kit
+        if: runner.os == 'Windows'
+        shell: python {0}
+        env:
+          KIT_COMMIT: ${{ github.sha }}
+          KIT_REF: ${{ github.ref }}
+          KIT_REPO: ${{ github.repository }}
+          KIT_RUN_ID: ${{ github.run_id }}
+          KIT_RUN_NUMBER: ${{ github.run_number }}
+          KIT_RUN_ATTEMPT: ${{ github.run_attempt }}
+          KIT_RUNNER_OS: ${{ runner.os }}
+          KIT_RUNNER_ARCH: ${{ runner.arch }}
         run: |
-          New-Item -Type Directory -Path dist/kit/sdk
-          Copy-Item target/release/forma.exe dist/kit/
-          Copy-Item -Recurse .sdk-producer/dist/extracted dist/kit/sdk/1.0.0
+          import datetime, hashlib, json, os, pathlib, shutil, subprocess, tempfile
+
+          def sha256(path: pathlib.Path) -> str:
+              return hashlib.sha256(path.read_bytes()).hexdigest()
+
+          kit = pathlib.Path("dist/kit")
+          if kit.exists():
+              shutil.rmtree(kit)
+          kit.mkdir(parents=True)
+
+          shutil.copy2("target/release/forma.exe", kit / "forma.exe")
+          shutil.copytree(".sdk-producer/dist/extracted", kit / "sdk/1.0.0")
+          shutil.copytree(".sdk-producer/dist/internal/1.0.0", kit / "sdk-assets/1.0.0")
+
+          extracted_files = sorted(
+              p.relative_to(kit / "sdk/1.0.0").as_posix()
+              for p in (kit / "sdk/1.0.0").rglob("*")
+              if p.is_file()
+          )
+          if len(extracted_files) != 43:
+              raise SystemExit(f"Expected 43 extracted SDK files, got {len(extracted_files)}")
+
+          instructions = """Forma Framework 1.0.0 - Internal Windows Engineering Kit
+          ======================================================
+
+          Internal engineering artifact only. Not a production release.
+
+          Contents
+          --------
+          - forma.exe            Forma CLI 1.0.0 (Windows x64)
+          - sdk/1.0.0/           43 verified Forma SDK 1.0.0 files (auto-discovered beside forma.exe)
+          - sdk-assets/1.0.0/    Pinned SDK 1.0.0 distribution assets and fixture signature
+          - provenance.json      Machine-readable CLI, SDK, and reviewed client provenance
+          - checksums.sha256     SHA-256 digests for all files in this kit
+
+          1. Verify Checksums (PowerShell)
+          --------------------------------
+          Get-Content checksums.sha256 | ForEach-Object {
+              $expected, $rel = $_ -split '  ', 2
+              $actual = (Get-FileHash -Algorithm SHA256 $rel).Hash.ToLowerInvariant()
+              if ($actual -ne $expected) { throw "Checksum mismatch: $rel" }
+          }
+          Write-Host "All kit checksums verified."
+
+          2. Install Locally
+          ------------------
+          Extract this kit to a dedicated folder outside any game project (for example C:\\FormaKit).
+          Keep sdk\\1.0.0 next to forma.exe. Add C:\\FormaKit to PATH in a standard (non-elevated) terminal.
+          For an isolated test profile, set an absolute FORMA_DATA_DIR outside any project:
+            $env:FORMA_DATA_DIR = "C:\\FormaTestProfile"
+
+          3. Register a Packaged Forma Client
+          -----------------------------------
+          Option A - Reviewed FormaGame/forma 03-receipt Win64 Shipping or Development build:
+            forma client register "C:\\Path\\To\\Packaged\\Windows"
+
+          Option B - Local build with an independently verified engineering receipt
+          (or reviewed FormaGame/forma Docs/RuntimeInventory.json):
+            $sha = (Get-FileHash -Algorithm SHA256 "C:\\Path\\To\\receipt.json").Hash.ToLowerInvariant()
+            forma client register "C:\\Path\\To\\Packaged\\Windows" --receipt "C:\\Path\\To\\receipt.json" --receipt-sha256 $sha
+
+          You may pass the packaged directory, bootstrap Forma.exe, or the inner binary under
+          Forma\\Binaries\\Win64\\ (Forma-Win64-Shipping.exe or Forma.exe).
+
+          Inspect or manage registrations:
+            forma client list
+            forma client info
+            forma client use <id>
+            forma client remove <id>
+
+          4. Create and Run a Project
+          ---------------------------
+            forma new my-game --offline
+            cd my-game
+            forma doctor --json
+            forma check --json
+            forma dev
+
+          Approve the project in Forma when prompted. Without a registered client, use:
+            forma dev --watch-only
+          """
+          instructions = "\n".join(line[10:] if line.startswith("          ") else line for line in instructions.splitlines()) + "\n"
+          (kit / "README.txt").write_bytes(instructions.encode("utf-8"))
+
+          rustc_ver = subprocess.check_output(["rustc", "--version"], text=True).strip()
+          asset_hashes = {
+              p.name: sha256(p)
+              for p in sorted((kit / "sdk-assets/1.0.0").iterdir())
+              if p.is_file()
+          }
+          provenance = {
+              "schema": 1,
+              "kind": "forma-framework-1.0.0-engineering-kit",
+              "release_authorized": False,
+              "cli": {
+                  "repository": os.environ["KIT_REPO"],
+                  "commit": os.environ["KIT_COMMIT"],
+                  "ref": os.environ["KIT_REF"],
+                  "version": "1.0.0",
+                  "target": "x86_64-pc-windows-msvc",
+                  "rustc": rustc_ver,
+                  "binary": "forma.exe",
+                  "binary_sha256": sha256(kit / "forma.exe"),
+              },
+              "sdk": {
+                  "repository": "FormaGame/sdk",
+                  "distribution_commit": "0b2f3c309419ea5ead47d8eec51a27ebf7aeb620",
+                  "tooling_commit": "0d417946ecdbbd6a1fd65f725c04b622d3b94a72",
+                  "version": "1.0.0",
+                  "fingerprint": "ad046f15d70cdcfa1028c1be59e0c8ca17897354c8ab6a79292c47a3414921cc",
+                  "extracted_file_count": len(extracted_files),
+                  "assets": asset_hashes,
+              },
+              "reviewed_clients": {
+                  "repository": "FormaGame/forma",
+                  "commit": "08757854380862f5a2c98fd50dee0f594668a987",
+                  "ipc": [2],
+                  "diagnostics_enabled": False,
+                  "builds": [
+                      {
+                          "build": "shipping",
+                          "program": "Forma-Win64-Shipping.exe",
+                          "sha256": "047c844fcb884cd1f35851c2a892de9ef42c8b7cd1859d23111c9a822006cfad",
+                      },
+                      {
+                          "build": "development",
+                          "program": "Forma.exe",
+                          "sha256": "9f3e5de84bfc8f2ae089063f31ba0b5917a789d09f0d24e3c44ffa158f57450f",
+                      },
+                  ],
+              },
+              "diagnostics_extension": {
+                  "profile": "diagnostics.v2.1",
+                  "schema_sha256": "6fcc07d8f2fe2e3d369da3150b95b19f043105e7f1f1f47f4fefcafe45d7e50d",
+                  "enabled_by_default": False,
+              },
+              "ci": {
+                  "run_id": os.environ["KIT_RUN_ID"],
+                  "run_number": os.environ["KIT_RUN_NUMBER"],
+                  "run_attempt": os.environ["KIT_RUN_ATTEMPT"],
+                  "runner_os": os.environ["KIT_RUNNER_OS"],
+                  "runner_arch": os.environ["KIT_RUNNER_ARCH"],
+                  "built_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              },
+          }
+          (kit / "provenance.json").write_bytes((json.dumps(provenance, indent=2) + "\n").encode("utf-8"))
+
+          kit_files = sorted(
+              p.relative_to(kit).as_posix()
+              for p in kit.rglob("*")
+              if p.is_file() and p.name != "checksums.sha256"
+          )
+          checksum_lines = [f"{sha256(kit / rel)}  {rel}" for rel in kit_files]
+          (kit / "checksums.sha256").write_bytes(("\n".join(checksum_lines) + "\n").encode("utf-8"))
+
+          # Self-verify every checksum and smoke-test portable kit execution
+          recorded = {}
+          for line in (kit / "checksums.sha256").read_text(encoding="utf-8").splitlines():
+              digest_hex, rel = line.split("  ", 1)
+              recorded[rel] = digest_hex
+              if sha256(kit / rel) != digest_hex:
+                  raise SystemExit(f"Kit checksum verification failed for {rel}")
+          if sorted(recorded.keys()) != kit_files:
+              raise SystemExit("Kit checksum manifest does not match kit file list")
+
+          with tempfile.TemporaryDirectory() as tmp:
+              work = pathlib.Path(tmp)
+              env = {**os.environ, "FORMA_DATA_DIR": str(work / "data")}
+              env.pop("FORMA_CLIENT", None)
+              forma_exe = str((kit / "forma.exe").resolve())
+              subprocess.run([forma_exe, "--version"], cwd=work, env=env, check=True)
+              out = subprocess.check_output([forma_exe, "client", "list", "--json"], cwd=work, env=env, text=True)
+              assert json.loads(out)["ok"] is True
+              subprocess.run([forma_exe, "new", "kit-smoke", "--offline"], cwd=work, env=env, check=True)
+              doc = subprocess.check_output([forma_exe, "doctor", "--json"], cwd=work / "kit-smoke", env=env, text=True)
+              assert json.loads(doc)["ok"] is True
+              chk = subprocess.check_output([forma_exe, "check", "--json"], cwd=work / "kit-smoke", env=env, text=True)
+              assert json.loads(chk)["ok"] is True
+          print(f"Verified Windows engineering kit with {len(kit_files)} hashed files.")
       - if: runner.os == 'Windows'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:

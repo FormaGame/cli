@@ -63,8 +63,33 @@ mod win {
                 .unwrap()
                 .success()
         );
-        let metadata = json!({"schema":1,"clients":[{"executable":inner,"sha256":hash(&inner),"role":"standalone","build":"development","ipc":[2],"contract":"1.0.0","fingerprint":"ad046f15d70cdcfa1028c1be59e0c8ca17897354c8ab6a79292c47a3414921cc"}]});
-        fs::write(data.join("framework-1/clients.json"), metadata.to_string()).unwrap();
+        let exe_hash = hash(&inner);
+        let receipt_bytes = serde_json::to_vec_pretty(&json!({
+            "schema": 1,
+            "contract": "1.0.0",
+            "fingerprint": "ad046f15d70cdcfa1028c1be59e0c8ca17897354c8ab6a79292c47a3414921cc",
+            "role": "standalone",
+            "platform": "windows",
+            "build": "development",
+            "program": "Forma.exe",
+            "sha256": exe_hash,
+            "ipc": [2]
+        }))
+        .unwrap();
+        let receipt = dir.path().join("win-test-receipt.json");
+        fs::write(&receipt, &receipt_bytes).unwrap();
+        let receipt_sha = format!("{:x}", Sha256::digest(&receipt_bytes));
+        assert!(
+            cli(&root)
+                .args(["client", "register"])
+                .arg(&outer)
+                .arg("--receipt")
+                .arg(&receipt)
+                .args(["--receipt-sha256", &receipt_sha, "--id", "win-dev"])
+                .status()
+                .unwrap()
+                .success()
+        );
         for _ in 0..2 {
             let out = cli(&game)
                 .args(["dev", "--once", "--client"])

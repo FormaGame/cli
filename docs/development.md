@@ -26,7 +26,9 @@ For a standalone resource run `forma new inventory --namespace example`. Other t
 
 ## Local checks
 
-`forma doctor --json` reports storage, SDK, fingerprint, editor, client and project checks. A client warning blocks native acceptance even when offline checks succeed. `forma dev --once` refreshes files without launching. Adding `--client` to that command exercises one launch and stop. `forma run --dry-run` shows an ordinary launch without an IPC endpoint.
+`forma doctor --json` reports storage, SDK, fingerprint, editor, client registration health, and project checks. A client warning blocks native acceptance even when offline checks succeed and prints exact `forma client register` / `forma client remove` / `forma client use` remediation. `forma dev --once` refreshes files without launching. Adding `--client` to that command exercises one launch and stop. `forma run --dry-run` shows an ordinary launch without an IPC endpoint.
+
+See [Standalone game integration](runtime-integration.md) for `forma client register`, `list`, `info`, `use`, and `remove`.
 
 ## Reproduce the SDK tests
 

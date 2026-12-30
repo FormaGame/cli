@@ -4,9 +4,10 @@
 
 ## Start a game
 
-Use the Framework **1.0.0 engineering kit** with a compatible standalone game installation. Keep the extracted `sdk` folder beside `forma` or `forma.exe` and put that directory on PATH.
+Use the Framework **1.0.0 engineering kit** with a compatible standalone game installation. Keep the extracted `sdk` folder beside `forma` or `forma.exe` and put that directory on PATH. Register a packaged Forma client once before running `forma dev`:
 
 ```sh
+forma client register "C:\Path\To\Packaged\Windows"
 forma new my-game
 cd my-game
 forma dev
@@ -14,7 +15,7 @@ forma dev
 
 Creation selects the reviewed SDK, installs the starter offline, verifies its lock and links LuaLS and WebUI declarations. Edit `packages/hello/client/main.lua`. The CLI manages `resources/`.
 
-A trusted Windows client must handle native approval and confirm resource readiness. In the starter, `/hello` returns **Greeted** and logs **Welcome to Forma!**. Native acceptance is pending. On macOS, reload is manual. Without a game, use `forma dev --watch-only` for local refresh and `forma doctor` to check what is missing.
+A trusted Windows client must handle native approval and confirm resource readiness over base IPC 2. In the starter, `/hello` returns **Greeted** and logs **Welcome to Forma!**. Native Windows execution with the packaged Unreal client is pending. On macOS, reload is manual. Without a game, use `forma dev --watch-only` for local refresh and `forma doctor` to check what is missing.
 
 See [SDK setup and recovery](docs/development.md) and [client integration](docs/runtime-integration.md).
 

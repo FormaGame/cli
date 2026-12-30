@@ -29,6 +29,8 @@ pub enum Action {
     },
     /// Install, verify and manage Lua SDK releases
     Sdk(sdk::Args),
+    /// Register, inspect and manage trusted Forma game clients
+    Client(client::Args),
     /// Remember a trusted client executable for future launches
     Config {
         #[command(subcommand)]
@@ -122,6 +124,7 @@ pub fn run(action: Action, offline: bool) -> Result<ExitCode> {
             }),
         )?,
         Action::Sdk(cmd) => sdk::run(cmd, offline)?,
+        Action::Client(cmd) => client::run(cmd)?,
         Action::Config {
             action: Config::Set { path, .. },
         } => {

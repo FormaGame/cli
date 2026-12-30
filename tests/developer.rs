@@ -420,3 +420,265 @@ fn json_never_echoes_untrusted_manifest_paths() {
         );
     }
 }
+
+#[test]
+fn trusted_client_registration_lifecycle_and_doctor_remediation() {
+    use sha2::{Digest, Sha256};
+
+    let l = Lab::new();
+    let (platform, rel_dir, dev_name, ship_name) = if cfg!(target_os = "windows") {
+        (
+            "windows",
+            "Forma/Binaries/Win64",
+            "Forma.exe",
+            "Forma-Win64-Shipping.exe",
+        )
+    } else if cfg!(target_os = "macos") {
+        ("macos", "Forma/Binaries/Mac", "Forma", "Forma-Mac-Shipping")
+    } else {
+        (
+            "linux",
+            "Forma/Binaries/Linux",
+            "Forma",
+            "Forma-Linux-Shipping",
+        )
+    };
+    let sha_file = |p: &Path| format!("{:x}", Sha256::digest(fs::read(p).unwrap()));
+    let sha_bytes = |b: &[u8]| format!("{:x}", Sha256::digest(b));
+
+    let dev_root = l.root().join("Clients/DevInstall");
+    let dev_exe = dev_root.join(rel_dir).join(dev_name);
+    fs::create_dir_all(dev_exe.parent().unwrap()).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_forma"), &dev_exe).unwrap();
+    let dev_hash = sha_file(&dev_exe);
+
+    let ship_root = l.root().join("Clients/ShipInstall");
+    let ship_exe = ship_root.join(rel_dir).join(ship_name);
+    fs::create_dir_all(ship_exe.parent().unwrap()).unwrap();
+    fs::copy(env!("CARGO_BIN_EXE_forma"), &ship_exe).unwrap();
+    // Append a trailing byte? No, copy another native binary or same binary; same binary hash is fine with distinct build/path.
+    let ship_hash = sha_file(&ship_exe);
+
+    // 1. Unreviewed executable without receipt MUST be rejected (never trust filename alone)
+    let msg = l.run(
+        ".",
+        &["client", "register", dev_root.to_str().unwrap()],
+        false,
+    );
+    assert!(msg.contains("receipt"), "{msg}");
+
+    // 2. Write schema-1 engineering receipt OUTSIDE any experience directory
+    let make_receipt = |build: &str, program: &str, hash: &str| {
+        serde_json::to_vec_pretty(&serde_json::json!({
+            "schema": 1,
+            "contract": "1.0.0",
+            "fingerprint": "ad046f15d70cdcfa1028c1be59e0c8ca17897354c8ab6a79292c47a3414921cc",
+            "role": "standalone",
+            "platform": platform,
+            "build": build,
+            "program": program,
+            "sha256": hash,
+            "ipc": [2],
+            "source_commit": "08757854380862f5a2c98fd50dee0f594668a987",
+            "engine": "5.8.4-58902052+++UE5+Release-5.8"
+        }))
+        .unwrap()
+    };
+    let dev_receipt_bytes = make_receipt("development", dev_name, &dev_hash);
+    let dev_receipt_sha = sha_bytes(&dev_receipt_bytes);
+    let dev_receipt = l.root().join("receipts/dev-client.json");
+    fs::create_dir_all(dev_receipt.parent().unwrap()).unwrap();
+    fs::write(&dev_receipt, &dev_receipt_bytes).unwrap();
+
+    // Wrong receipt SHA-256 must fail
+    l.run(
+        ".",
+        &[
+            "client",
+            "register",
+            dev_root.to_str().unwrap(),
+            "--receipt",
+            dev_receipt.to_str().unwrap(),
+            "--receipt-sha256",
+            &"0".repeat(64),
+        ],
+        false,
+    );
+
+    // Receipt inside an experience directory must fail
+    l.world();
+    let exp_receipt = l.root().join("world/dev-client.json");
+    fs::write(&exp_receipt, &dev_receipt_bytes).unwrap();
+    let msg = l.run(
+        ".",
+        &[
+            "client",
+            "register",
+            dev_root.to_str().unwrap(),
+            "--receipt",
+            exp_receipt.to_str().unwrap(),
+            "--receipt-sha256",
+            &dev_receipt_sha,
+        ],
+        false,
+    );
+    assert!(msg.contains("experience"), "{msg}");
+
+    // 3. Register development client by packaged directory with valid receipt + independent sha256
+    let reg_out = l.run(
+        ".",
+        &[
+            "client",
+            "register",
+            dev_root.to_str().unwrap(),
+            "--receipt",
+            dev_receipt.to_str().unwrap(),
+            "--receipt-sha256",
+            &dev_receipt_sha,
+            "--id",
+            "local-dev",
+            "--json",
+        ],
+        true,
+    );
+    let reg: Value = serde_json::from_str(&reg_out).unwrap();
+    assert_eq!(reg["ok"], true);
+    assert_eq!(reg["client"]["id"], "local-dev");
+    assert_eq!(reg["client"]["ipc"], 2);
+    assert_eq!(reg["client"]["diagnostics"], "base");
+    assert_eq!(reg["client"]["provenance"], "engineering-receipt");
+
+    // forma doctor now reports client pass
+    let doc: Value = serde_json::from_str(&l.run("world", &["doctor", "--json"], true)).unwrap();
+    let client_row = doc["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["check"] == "client")
+        .unwrap();
+    assert_eq!(client_row["status"], "pass");
+    assert!(
+        client_row["message"]
+            .as_str()
+            .unwrap()
+            .contains("local-dev")
+    );
+    assert!(client_row["message"].as_str().unwrap().contains("base"));
+
+    // 4. Register second (shipping) client by inner executable -> multiple installations supported
+    let ship_receipt_bytes = make_receipt("shipping", ship_name, &ship_hash);
+    let ship_receipt_sha = sha_bytes(&ship_receipt_bytes);
+    let ship_receipt = l.root().join("receipts/ship-client.json");
+    fs::write(&ship_receipt, &ship_receipt_bytes).unwrap();
+    l.run(
+        ".",
+        &[
+            "client",
+            "register",
+            ship_exe.to_str().unwrap(),
+            "--receipt",
+            ship_receipt.to_str().unwrap(),
+            "--receipt-sha256",
+            &ship_receipt_sha,
+            "--id",
+            "local-ship",
+        ],
+        true,
+    );
+    let list: Value =
+        serde_json::from_str(&l.run(".", &["client", "list", "--json"], true)).unwrap();
+    assert_eq!(list["clients"].as_array().unwrap().len(), 2);
+    l.run(".", &["client", "use", "local-ship"], true);
+    let info: Value =
+        serde_json::from_str(&l.run(".", &["client", "info", "--json"], true)).unwrap();
+    assert_eq!(info["client"]["id"], "local-ship");
+    assert_eq!(info["client"]["build"], "shipping");
+
+    // 5. Simulate changed binary checksum on local-ship -> doctor & info detect and give remediation
+    let mut modified = fs::read(&ship_exe).unwrap();
+    modified.push(0);
+    fs::write(&ship_exe, &modified).unwrap();
+    let doc_bad: Value =
+        serde_json::from_str(&l.run("world", &["doctor", "--json"], true)).unwrap();
+    let row_bad = doc_bad["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["check"] == "client")
+        .unwrap();
+    assert_eq!(row_bad["status"], "warning");
+    assert!(row_bad["message"].as_str().unwrap().contains("checksum"));
+    assert!(
+        row_bad["message"]
+            .as_str()
+            .unwrap()
+            .contains("forma client register")
+    );
+    let info_bad = l.run(".", &["client", "info", "local-ship"], false);
+    assert!(info_bad.contains("checksum_mismatch"), "{info_bad}");
+
+    // 6. Simulate moved installation on local-dev -> switch to local-dev and verify doctor flags missing
+    let moved_root = l.root().join("Clients/DevMoved");
+    fs::rename(&dev_root, &moved_root).unwrap();
+    l.run(".", &["client", "remove", "local-ship"], true);
+    let doc_moved: Value =
+        serde_json::from_str(&l.run("world", &["doctor", "--json"], true)).unwrap();
+    let row_moved = doc_moved["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["check"] == "client")
+        .unwrap();
+    assert_eq!(row_moved["status"], "warning");
+    assert!(
+        row_moved["message"]
+            .as_str()
+            .unwrap()
+            .contains("missing or moved")
+    );
+    assert!(
+        row_moved["message"]
+            .as_str()
+            .unwrap()
+            .contains("forma client remove local-dev")
+    );
+
+    // 7. Re-register moved installation under the same ID -> cleanly replaces stale entry
+    l.run(
+        ".",
+        &[
+            "client",
+            "register",
+            moved_root.to_str().unwrap(),
+            "--receipt",
+            dev_receipt.to_str().unwrap(),
+            "--receipt-sha256",
+            &dev_receipt_sha,
+            "--id",
+            "local-dev",
+        ],
+        true,
+    );
+    let info_ok: Value =
+        serde_json::from_str(&l.run(".", &["client", "info", "--json"], true)).unwrap();
+    assert_eq!(info_ok["ok"], true);
+    assert_eq!(info_ok["client"]["status"], "ok");
+
+    // 8. Remove registration -> doctor reports missing client with register command
+    l.run(".", &["client", "remove", "local-dev"], true);
+    let doc_empty: Value =
+        serde_json::from_str(&l.run("world", &["doctor", "--json"], true)).unwrap();
+    let row_empty = doc_empty["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["check"] == "client")
+        .unwrap();
+    assert_eq!(row_empty["status"], "warning");
+    assert!(
+        row_empty["message"]
+            .as_str()
+            .unwrap()
+            .contains("forma client register")
+    );
+}

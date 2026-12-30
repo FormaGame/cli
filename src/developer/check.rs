@@ -250,13 +250,17 @@ pub fn report(json: bool, doctor: bool) -> Result<ExitCode> {
             sdk::manifest::FINGERPRINT
         ),
     );
-    match client::diagnosis() {
+    let client_diag = client::diagnosis();
+    match client_diag.summary {
         Ok(note) => add("client", "pass", note),
         Err(e) => add(
             "client",
             "warning",
             format!("Developer session blocked. {e}"),
         ),
+    }
+    if let Some(warning) = client_diag.stale_warning {
+        add("client_inventory", "warning", warning);
     }
     let mut checked_lua = false;
     let mut validate = |project: &Project| -> Result<Vec<String>> {

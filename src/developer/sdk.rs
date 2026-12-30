@@ -202,6 +202,13 @@ pub(super) fn set_client(path: PathBuf) -> Result<()> {
     s.config.client = Some(path);
     s.save()
 }
+pub(super) fn clear_client() -> Result<()> {
+    let mut s = open()?;
+    if s.config.client.take().is_some() {
+        s.save()?;
+    }
+    Ok(())
+}
 pub(super) fn default_version() -> Result<Option<String>> {
     Ok(open()?.config.selected)
 }

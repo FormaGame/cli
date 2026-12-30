@@ -1,34 +1,64 @@
 # Standalone game integration
 
-## Installer handoff for 06
+## Trusted client registration
 
-The CLI reads installer-owned `framework-1/clients.json` in the Forma data directory. Defaults are `%LOCALAPPDATA%\Forma` on Windows, `~/Library/Application Support/Forma` on Mac, and `$XDG_DATA_HOME/forma` or `~/.local/share/forma` on Linux. A test profile can set an absolute `FORMA_DATA_DIR` outside any project. The installer must protect this directory, validate its build provenance and record each supported inner executable. The metadata format below is local to the CLI pending installer integration. Never copy it from a game project or ask players to author it.
+The CLI stores trusted standalone client registrations in `framework-1/clients.json` inside the Forma data directory (`%LOCALAPPDATA%\Forma` on Windows, `~/Library/Application Support/Forma` on macOS, `$XDG_DATA_HOME/forma` or `~/.local/share/forma` on Linux, or an explicit absolute `FORMA_DATA_DIR` outside any project).
+
+Pending a production installer, authorized developers can register locally packaged Forma builds directly with `forma client` without hand-editing `clients.json`. The stored schema (`schema: 1`) remains compatible with future automatic installer registration.
+
+| Command | Purpose |
+| --- | --- |
+| `forma client register <path>` | Register a packaged installation directory, bootstrap `Forma.exe`, or inner binary under `Forma/Binaries/<Platform>` |
+| `forma client list [--json]` | List all registered clients and verify their live health (`ok`, `missing`, `checksum_mismatch`, etc.) |
+| `forma client info [id] [--json]` | Show provenance, protocol capabilities, checksums and remediation for a registered client |
+| `forma client use <id>` | Select the active default client when multiple installations are registered |
+| `forma client remove <id>` | Atomically remove a registration (including stale or moved installations) |
+
+### Provenance and trust rules
+
+- **Never trust an experience:** neither the client executable nor any receipt may reside inside a Forma experience or package directory. Symlinks and Windows reparse points inside the packaged layout are rejected.
+- **Never assume compatibility by filename:** `forma client register <path>` validates the approved Unreal packaged layout (`Forma/Binaries/Win64/Forma-Win64-Shipping.exe` or `Forma/Binaries/Win64/Forma.exe` on Windows), native executable header, host platform, standalone role, contract `1.0.0`, SDK fingerprint `ad046f15d70cdcfa1028c1be59e0c8ca17897354c8ab6a79292c47a3414921cc`, and executable SHA-256.
+- **Reviewed native builds:** without `--receipt`, `forma client register` accepts only executables whose SHA-256 matches the pinned reviewed builds from `FormaGame/forma` commit `08757854380862f5a2c98fd50dee0f594668a987` (`03-receipt.md` / `Docs/RuntimeInventory.json`):
+  - Win64 Shipping (`Forma-Win64-Shipping.exe`): `047c844fcb884cd1f35851c2a892de9ef42c8b7cd1859d23111c9a822006cfad`
+  - Win64 Development (`Forma.exe`): `9f3e5de84bfc8f2ae089063f31ba0b5917a789d09f0d24e3c44ffa158f57450f`
+- **Independently verified engineering receipts:** for another local build, supply `--receipt <file> --receipt-sha256 <64-hex>` where the digest comes from an independent build record. Supported receipt formats are `FormaGame/forma/Docs/RuntimeInventory.json` and schema-1 client receipts:
 
 ```json
 {
   "schema": 1,
-  "clients": [{
-    "executable": "C:\\Forma\\Forma\\Binaries\\Win64\\Forma.exe",
-    "sha256": "<lowercase SHA-256 of this exact inner executable>",
-    "contract": "1.0.0",
-    "fingerprint": "ad046f15d70cdcfa1028c1be59e0c8ca17897354c8ab6a79292c47a3414921cc",
-    "role": "standalone",
-    "build": "development",
-    "ipc": [2]
-  }]
+  "contract": "1.0.0",
+  "fingerprint": "ad046f15d70cdcfa1028c1be59e0c8ca17897354c8ab6a79292c47a3414921cc",
+  "role": "standalone",
+  "platform": "windows",
+  "build": "shipping",
+  "program": "Forma-Win64-Shipping.exe",
+  "sha256": "<lowercase SHA-256 of the inner executable>",
+  "ipc": [2],
+  "source_commit": "08757854380862f5a2c98fd50dee0f594668a987",
+  "engine": "5.8.4-58902052+++UE5+Release-5.8"
 }
 ```
 
-List only verified implementations. The reviewed game source at `13f7f5adffac074961407f5c6e1a9e76da0619dd` implements the prior IPC 1 envelope. It cannot serve as evidence for this IPC 2 example. A shipping entry requires separate native approval, supported developer operation and the inner `Forma-Win64-Shipping.exe`. No multiplayer client or host is eligible. Optional `diagnostics` and `diagnostics_sha256` must match the mutually deployed SDK 02 profile and schema. Leave both absent for base IPC 2.
+- **Base IPC 2 by default:** the current reviewed native client (`FormaGame/forma` `08757854380862f5a2c98fd50dee0f594668a987`) implements base IPC 2 (`session.hello`, `session.pending`, `session.ready`, `session.denied`, `session.timeout`, `session.revoked`, `session.failure`, `resource.inspect`, `resource.reload`, `session.stop`). Optional `diagnostics` (`diagnostics.v2.1`) and `diagnostics_sha256` (`6fcc07d8f2fe2e3d369da3150b95b19f043105e7f1f1f47f4fefcafe45d7e50d`) are left unset unless a verified receipt explicitly attests bilateral support.
+- **Installer handoff compatibility:** a future production installer can write `framework-1/clients.json` entries using the existing `schema: 1` format (`executable`, `sha256`, `contract`, `fingerprint`, `role`, `build`, `ipc`, and optional `diagnostics`/`diagnostics_sha256`, `id`, `platform`, `provenance`, `source_commit`, `engine`, `install_root`).
 
-Explicit `--client`, saved `forma config set client`, then `FORMA_CLIENT` select among trusted builds. Without a selection exactly one entry must exist. The Windows bootstrap path selects a verified inner image. No selection can grant native access. An ordinary `forma run` can launch an explicitly selected executable without developer control.
+### Client selection and lifecycle
 
-## Acceptance procedure
+Explicit `--client <id-or-path>`, saved `forma config set client`, `FORMA_CLIENT`, and `forma client use <id>` (stored as `default` in `clients.json`) select among registered builds. Passing a packaged installation directory, bootstrap `Forma.exe`, inner binary, or registration ID resolves to the verified inner executable. Without a selection, exactly one healthy registration must exist.
 
-1. Extract the CLI kit in a fresh folder and use a non-elevated account. Check the inner binary digest against the reviewed build record. Run `forma new my-game` under a directory containing spaces and ë. Enter the project and run `forma doctor --json`. Require the exact SDK fingerprint, matching declarations, a verified standalone client and valid lock. A warning about a missing profile blocks this check.
-2. Run `forma dev`. Windows passes the absolute experience argument and `-FormaDev` separately, with a preconnected private pipe as the sole inherited handle. The CLI checks the image and child token. The client must validate the launcher and clear inheritance before spawning children. Confirm that no grandchildren inherit the stream.
-3. Test denial, expiry and revocation in the native UI. Retry by launching a fresh session. Confirm the digest of the exact lock bytes. Require a matching nonzero generation and checksum for every resource before testing `/hello`.
-4. Change the greeting with an editor that replaces files on save. Expect one reload of the changed root and its native reverse dependency closure. Verify a syntax error preserves the installed files and a refused reload restores the journal. Independent changed roots require a fresh launch. An uncertain response requires checking client state before relaunch.
-5. Exercise Ctrl+C, client exit, stale lock and repeated launch. Stopping ends developer control and leaves the game running. On Mac use `forma dev --watch-only` and manually issue `/dev resources reload demo.hello` in a compatible development client after disk refresh.
+- **Multiple installations:** register both Shipping and Development builds with distinct IDs and switch with `forma client use <id>` or `--client <id>`.
+- **Moved installations / stale entries:** `forma client list`, `forma client info`, and `forma doctor` report missing or moved entries and provide exact `forma client remove <id>` / `forma client register <path>` commands. Re-registering with the same `--id` replaces a missing entry cleanly.
+- **Changed binary checksums:** rebuilt binaries fail digest verification before launch and prompt re-registration with an updated receipt.
+- **Ordinary launch:** `forma run --client <path>` can launch an explicitly selected executable without opening a developer IPC session.
 
-For an isolated Windows transport check run `cargo test --locked --test windows_pipe -- --required "C:\path to verified SDK extraction"` as a standard user. This launches a test executable twice through the actual private pipe. Game readiness, permission handling and lifecycle cleanup still require a real native peer.
+## Acceptance procedure (Windows)
+
+1. Extract the Windows engineering kit (`forma-framework-1.0.0-win64-internal`) to a fresh folder outside any project under a non-elevated account and verify `checksums.sha256`.
+2. Register the packaged standalone game with `forma client register <packaged-dir>` (or with `--receipt` and `--receipt-sha256`). Confirm `forma client info` reports `status: ok`, `IPC: 2 (base)`, and the expected executable SHA-256.
+3. Run `forma new my-game --offline` under a directory containing spaces and `ë`. Enter the project and run `forma doctor --json`. Require the exact SDK fingerprint, matching declarations, a verified standalone client (`"status": "pass"`), and a valid lock.
+4. Run `forma dev`. Windows launches the inner executable directly with `"-FormaExperience=<absolute path>"` and `"-FormaDev"` and a preconnected private named pipe as the sole inherited handle. Wait for `session.pending` (up to 90s startup, 120s consent window) and approve the project in Forma. Confirm matching nonzero generations and test `/hello`.
+5. Test denial (`consent`, `disabled`, `operator`), timeout (120s), and revocation (`disabled`, `folder`, `policy`, `grants`). Retry in a fresh session.
+6. Test the `FormaGame/packs` `fixtures/shop` two-resource experience (`demo.catalog` + `demo.shop`). Edit `demo.catalog`, verify one reload of `demo.catalog` with native reverse-dependency restart of `demo.shop`, verify syntax errors preserve installed files, and verify a refused reload rolls back disk and `forma.lock`.
+7. Exercise Ctrl+C (`session.stop` leaves the game running), client exit, external `forma.lock` edits, and repeated launch.
+
+For an isolated Windows transport check without the Unreal game, run `cargo test --locked --test windows_pipe -- --required "C:\path\to\verified\sdk\1.0.0"` as a standard user. This registers a test executable via `forma client register` and launches it twice over the actual private inherited pipe. Real Unreal readiness, consent UI, and gameplay execution still require testing against the packaged Windows game.
