@@ -59,7 +59,8 @@ jobs:
           $secret = ConvertTo-SecureString ([guid]::NewGuid().ToString('N') + 'aA1!') -AsPlainText -Force
           $account = New-LocalUser -Name $user -Password $secret
           $diagDir = Join-Path $env:RUNNER_TEMP ("forma-ipc-" + [guid]::NewGuid().ToString('N'))
-          New-Item -ItemType Directory -Path $diagDir -Force | Out-Null
+          $workDir = Join-Path $diagDir 'workspace'
+          New-Item -ItemType Directory -Path $workDir -Force | Out-Null
           $stdoutLog = Join-Path $diagDir 'stdout.log'
           $stderrLog = Join-Path $diagDir 'stderr.log'
           $stageLog = Join-Path $diagDir 'stages.log'
@@ -70,7 +71,7 @@ jobs:
             $cred = [pscredential]::new("$env:COMPUTERNAME\$user", $secret)
             $sdkPath = "$pwd\.sdk-producer\dist\extracted"
             $proc = Start-Process -FilePath $suite.executable `
-              -ArgumentList "--required `"$sdkPath`" --diag `"$stageLog`"" `
+              -ArgumentList "--required `"$sdkPath`" --diag `"$stageLog`" --workspace `"$workDir`"" `
               -Credential $cred -LoadUserProfile -WorkingDirectory $pwd `
               -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog `
               -Wait -PassThru

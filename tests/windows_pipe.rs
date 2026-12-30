@@ -71,6 +71,7 @@ mod win {
         stage: &str,
         cwd: &Path,
         data: &Path,
+        temp_dir: &Path,
         args: &[&std::ffi::OsStr],
     ) -> std::process::Output {
         let bin = Path::new(env!("CARGO_BIN_EXE_forma"));
@@ -83,6 +84,8 @@ mod win {
         let mut cmd = Command::new(bin);
         cmd.current_dir(cwd)
             .env("FORMA_DATA_DIR", data)
+            .env("TEMP", temp_dir)
+            .env("TMP", temp_dir)
             .env("RUST_BACKTRACE", "1")
             .env_remove("FORMA_CLIENT")
             .args(args);
@@ -115,6 +118,7 @@ mod win {
         let mut required = false;
         let mut sdk: Option<std::ffi::OsString> = None;
         let mut diag: Option<PathBuf> = None;
+        let mut workspace: Option<PathBuf> = None;
         let mut i = 0;
         while i < args.len() {
             if args[i] == "--required" {
@@ -123,6 +127,9 @@ mod win {
                 i += 2;
             } else if args[i] == "--diag" {
                 diag = args.get(i + 1).map(PathBuf::from);
+                i += 2;
+            } else if args[i] == "--workspace" {
+                workspace = args.get(i + 1).map(PathBuf::from);
                 i += 2;
             } else {
                 i += 1;
@@ -142,16 +149,61 @@ mod win {
         let current_exe = env::current_exe().expect("stage 2: cannot determine current_exe");
         let forma_bin = Path::new(env!("CARGO_BIN_EXE_forma"));
         log_line(&format!(
-            "Stage 2 context: cwd='{}' temp='{}' current_exe='{}' forma_bin='{}' forma_bin_exists={}",
+            "Stage 2 context: cwd='{}' inherited_temp='{}' workspace={:?} current_exe='{}' forma_bin='{}' forma_bin_exists={}",
             env::current_dir()
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|e| format!("<err: {e}>")),
             env::temp_dir().display(),
+            workspace.as_ref().map(|p| p.display().to_string()),
             current_exe.display(),
             forma_bin.display(),
             forma_bin.is_file()
         ));
-        let dir = tempfile::tempdir().expect("stage 2: failed to create temporary workspace");
+        let dir = if let Some(ws) = workspace.as_ref() {
+            assert!(
+                ws.is_absolute(),
+                "stage 2: --workspace must be an absolute path, got '{}'",
+                ws.display()
+            );
+            assert!(
+                ws.is_dir(),
+                "stage 2: workspace directory '{}' does not exist or is not accessible",
+                ws.display()
+            );
+            let probe = ws.join(".write-probe");
+            fs::write(&probe, b"ok").unwrap_or_else(|e| {
+                panic!(
+                    "stage 2: workspace directory '{}' is not writable: {e}",
+                    ws.display()
+                )
+            });
+            fs::remove_file(&probe).unwrap_or_else(|e| {
+                panic!(
+                    "stage 2: failed to clean up workspace write probe '{}': {e}",
+                    probe.display()
+                )
+            });
+            tempfile::tempdir_in(ws).unwrap_or_else(|e| {
+                panic!(
+                    "stage 2: failed to create temporary workspace in '{}': {e}",
+                    ws.display()
+                )
+            })
+        } else {
+            tempfile::tempdir().expect("stage 2: failed to create temporary workspace")
+        };
+        let child_temp = dir.path().join("tmp");
+        fs::create_dir_all(&child_temp).unwrap_or_else(|e| {
+            panic!(
+                "stage 2: failed to create isolated temp dir '{}': {e}",
+                child_temp.display()
+            )
+        });
+        log_line(&format!(
+            "Stage 2 ok: workspace='{}' child_temp='{}'",
+            dir.path().display(),
+            child_temp.display()
+        ));
         let root = dir.path().join("Forma ë");
         let inner = root.join("Forma/Binaries/Win64/Forma.exe");
         fs::create_dir_all(inner.parent().unwrap())
@@ -183,6 +235,7 @@ mod win {
             "Stage 4 (sdk install)",
             &root,
             &data,
+            &child_temp,
             &[os("sdk"), os("install"), os("--path"), sdk_path.as_os_str()],
         );
         assert!(
@@ -197,6 +250,7 @@ mod win {
             "Stage 5 (new my-game)",
             &root,
             &data,
+            &child_temp,
             &[os("new"), os("my-game"), os("--offline")],
         );
         assert!(
@@ -249,6 +303,7 @@ mod win {
             "Stage 7 (client register)",
             &root,
             &data,
+            &child_temp,
             &[
                 os("client"),
                 os("register"),
@@ -286,6 +341,7 @@ mod win {
                 },
                 &game,
                 &data,
+                &child_temp,
                 &[os("dev"), os("--once"), os("--client"), outer.as_os_str()],
             );
             let child_trace = fs::read_to_string(&child_log).unwrap_or_default();
