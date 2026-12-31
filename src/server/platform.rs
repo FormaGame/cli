@@ -262,28 +262,58 @@ pub fn birth(pid: u32, exe: &Path) -> Result<Option<u64>> {
 #[cfg(not(windows))]
 pub fn birth(pid: u32, exe: &Path) -> Result<Option<u64>> {
     use sysinfo::*;
-    let mut system = System::new();
     let id = Pid::from_u32(pid);
-    system.refresh_processes_specifics(
-        ProcessesToUpdate::Some(&[id]),
-        true,
-        ProcessRefreshKind::nothing().with_exe(UpdateKind::Always),
-    );
-    let Some(p) = system.process(id) else {
-        return Ok(None);
-    };
-    if p.status() == ProcessStatus::Zombie {
-        return Ok(None);
+    resolve_process_image(exe, || {
+        let mut system = System::new();
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::Some(&[id]),
+            true,
+            ProcessRefreshKind::nothing().with_exe(UpdateKind::Always),
+        );
+        let p = system.process(id)?;
+        (p.status() != ProcessStatus::Zombie).then(|| (p.start_time(), p.exe().map(Path::to_owned)))
+    })
+}
+
+#[cfg(not(windows))]
+fn resolve_process_image(
+    exe: &Path,
+    mut snapshot: impl FnMut() -> Option<(u64, Option<PathBuf>)>,
+) -> Result<Option<u64>> {
+    // Linux can drop /proc/<pid>/exe before the process becomes a zombie.
+    // Refresh the whole snapshot. An unreadable live image never proves exit.
+    for attempt in 0..=5 {
+        let Some((start, image)) = snapshot() else {
+            return Ok(None);
+        };
+        if let Some(path) = image {
+            ensure!(
+                path.canonicalize()? == exe.canonicalize()?,
+                "process image mismatch. Refusing to control this PID"
+            );
+            ensure!(start != 0, "unavailable process creation time");
+            return Ok(Some(start));
+        }
+        if attempt < 5 {
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
-    ensure!(
-        p.exe()
-            .context("cannot establish process image")?
-            .canonicalize()?
-            == exe.canonicalize()?,
-        "process image mismatch. Refusing to control this PID"
+    bail!("cannot establish process image")
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn incomplete_exit_snapshot_requires_confirmation() -> Result<()> {
+    let exe = std::env::current_exe()?;
+    let mut exiting = [Some((42, None)), None].into_iter();
+    assert_eq!(
+        resolve_process_image(&exe, || exiting.next().unwrap())?,
+        None
     );
-    ensure!(p.start_time() != 0, "unavailable process creation time");
-    Ok(Some(p.start_time()))
+    assert!(resolve_process_image(&exe, || Some((42, None))).is_err());
+    let mut changed = [Some((42, None)), Some((43, Some(std::env::current_dir()?)))].into_iter();
+    assert!(resolve_process_image(&exe, || changed.next().unwrap()).is_err());
+    Ok(())
 }
 
 #[cfg(windows)]
