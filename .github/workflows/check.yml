@@ -10,7 +10,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, ubuntu-24.04, windows-2025]
+        # Run macOS tests on Intel while the hosted arm64 pool is capacity limited.
+        os: [macos-15-intel, ubuntu-24.04, windows-2025]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -45,6 +46,11 @@ jobs:
           FORMA_SDK_FIXTURES: ${{ github.workspace }}/.sdk-producer/dist/framework/1.0.0
           FORMA_SDK_EXTRACTED: ${{ github.workspace }}/.sdk-producer/dist/extracted
       - run: cargo build --release --locked --bin forma
+      - name: Cross-build the Apple Silicon CLI
+        if: runner.os == 'macOS'
+        run: |
+          rustup target add aarch64-apple-darwin
+          cargo build --release --locked --bin forma --target aarch64-apple-darwin
       - name: Exercise the inherited pipe as an unelevated Windows user
         if: runner.os == 'Windows'
         shell: pwsh
