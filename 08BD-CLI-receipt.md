@@ -78,3 +78,16 @@ python3.14 dist/08BD/sdk/scripts/check_resources.py --cli "$PWD/target/release/f
 The integration script now streams SHA-256 with .NET, disposes both resources on error and preserves uppercase evidence and lowercase native configuration digests. Kit manifest comparison remains case-insensitive. The workflow runs tests/server_profile.ps1 under both Windows PowerShell 5.1 and PowerShell 7 with the temporary credentials and reports native module path membership and Utility module availability. The wrapper rejects administrative execution on Windows, runs the full profile test and checks known vectors, Unicode, spaces, literal brackets, missing-file failure and exclusive reopen.
 
 Local PowerShell 7.7.1 on macOS arm64 passed the SDK install, both profiles and hash regressions. The Unix process snapshot regression and peer harness passed locally and the Linux shutdown failure cleared in the linked run. Use the successful Windows workflow artifact for updated scripts. The local GNU ZIP above records the original implementation only.
+
+### Verified Windows MSVC handoff
+
+**PASS for the unelevated Windows integration suite** at `f559ac77fdb17392e07fe3271fc6939bc98fd9cb`. [Windows job 164222557746](https://github.com/FormaGame/cli/actions/runs/53035665442/job/164222557746) completed the inherited pipe harness, both profile and hashing runs, kit smoke checks and upload. Windows PowerShell 5.1.26100.34029 reported two available Utility modules and PowerShell 7.6.11 reported one. Both included their native module directory. No module search path changes or additional permissions were needed. Linux passed on the same revision.
+
+[Download the verified MSVC kit](https://github.com/FormaGame/cli/actions/runs/53035665442/artifacts/18359011861) and follow the Windows handoff above using the following hashes for this artifact. It supersedes the earlier local GNU kit for testing.
+
+| File | SHA-256 |
+| --- | --- |
+| GitHub artifact ZIP 18359011861 | `7e5e66994909bc7a57d5eb227c167c3fe5e22dda3e914e7f95a6a31e306fb1b5` |
+| forma.exe | `83e1cabec281a834106fba1cdd9ef84463c6cbe29da073dc4e411f70f2a5bbb6` |
+
+The downloaded ZIP matched GitHub's digest. Independently verified all 90 listed files, the x64 PE header, commit and run provenance, unchanged 08BD fingerprint and all 81 extracted SDK files against the local verified extraction. The repeat local run passed 140 Rust tests, the Unix peer harness, formatting, macOS and Windows GNU Clippy and both release builds. A separate local manifest test accepted the matching binary and rejected altered bytes before execution. Live Unreal testing still requires the signed server bundle and independent approval pins.
