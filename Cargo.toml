@@ -5,7 +5,7 @@ edition = "2024"
 description = "Forma command-line tools for package development, installation and publishing"
 repository = "https://github.com/FormaGame/cli"
 publish = false
-include = ["/src/**/*.rs", "/src/developer/session/*.json", "/Cargo.toml", "/Cargo.lock", "/README.md"]
+include = ["/src/**/*.rs", "/src/server/contract/*", "/src/developer/session/*.json", "/Cargo.toml", "/Cargo.lock", "/README.md"]
 
 [dependencies]
 anyhow = "1"
@@ -18,7 +18,9 @@ tempfile = "3"
 toml = "0.9"
 url = "2"
 walkdir = "2"
-zip = { version = "2", default-features = false }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+sysinfo = { version = "0.39", default-features = false, features = ["system", "disk"] }
+libc = "0.2"
 toml_edit = "0.25"
 ureq = { version = "2.12", default-features = false, features = ["tls"] }
 serde_json = "1"
@@ -38,4 +40,9 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 [[test]]
 name = "windows_pipe"
 path = "tests/windows_pipe.rs"
+harness = false
+
+[[test]]
+name = "server_peer"
+path = "tests/server_peer.rs"
 harness = false

@@ -8,7 +8,7 @@ Pending a production installer, authorized developers can register locally packa
 
 | Command | Purpose |
 | --- | --- |
-| `forma client register <path>` | Register a packaged installation directory, bootstrap `Forma.exe`, or inner binary under `Forma/Binaries/<Platform>` |
+| `forma client register <path> --receipt <file> --receipt-sha256 <digest>` | Register a packaged installation directory, bootstrap `Forma.exe`, or inner binary under `Forma/Binaries/<Platform>` |
 | `forma client list [--json]` | List all registered clients and verify their live health (`ok`, `missing`, `checksum_mismatch`, etc.) |
 | `forma client info [id] [--json]` | Show provenance, protocol capabilities, checksums and remediation for a registered client |
 | `forma client use <id>` | Select the active default client when multiple installations are registered |
@@ -17,29 +17,27 @@ Pending a production installer, authorized developers can register locally packa
 ### Provenance and trust rules
 
 - **Never trust an experience:** neither the client executable nor any receipt may reside inside a Forma experience or package directory. Symlinks and Windows reparse points inside the packaged layout are rejected.
-- **Never assume compatibility by filename:** `forma client register <path>` validates the approved Unreal packaged layout (`Forma/Binaries/Win64/Forma-Win64-Shipping.exe` or `Forma/Binaries/Win64/Forma.exe` on Windows), native executable header, host platform, standalone role, contract `1.0.0`, SDK fingerprint `ad046f15d70cdcfa1028c1be59e0c8ca17897354c8ab6a79292c47a3414921cc`, and executable SHA-256.
-- **Reviewed native builds:** without `--receipt`, `forma client register` accepts only executables whose SHA-256 matches the pinned reviewed builds from `FormaGame/forma` commit `08757854380862f5a2c98fd50dee0f594668a987` (`03-receipt.md` / `Docs/RuntimeInventory.json`):
-  - Win64 Shipping (`Forma-Win64-Shipping.exe`): `047c844fcb884cd1f35851c2a892de9ef42c8b7cd1859d23111c9a822006cfad`
-  - Win64 Development (`Forma.exe`): `9f3e5de84bfc8f2ae089063f31ba0b5917a789d09f0d24e3c44ffa158f57450f`
-- **Independently verified engineering receipts:** for another local build, supply `--receipt <file> --receipt-sha256 <64-hex>` where the digest comes from an independent build record. Supported receipt formats are `FormaGame/forma/Docs/RuntimeInventory.json` and schema-1 client receipts:
+- **Never assume compatibility by filename:** `forma client register <path>` validates the approved Unreal packaged layout (`Forma/Binaries/Win64/Forma-Win64-Shipping.exe` or `Forma/Binaries/Win64/Forma.exe` on Windows), native executable header, host platform, standalone role, contract `1.0.0`, SDK fingerprint `564489a17cad90f1f59978e1a40e1c1a15e5aead4dee22193f558353aa549565`, and executable SHA-256.
+- **Native builds** require an independent receipt. The previous built-in client digests were for a different SDK fingerprint.
+- **Independently verified engineering receipts:** for a local build, supply `--receipt <file> --receipt-sha256 <64-hex>` where the digest comes from an independent build record. Supported receipt formats are `FormaGame/forma/Docs/RuntimeInventory.json` and schema-1 client receipts:
 
 ```json
 {
   "schema": 1,
   "contract": "1.0.0",
-  "fingerprint": "ad046f15d70cdcfa1028c1be59e0c8ca17897354c8ab6a79292c47a3414921cc",
+  "fingerprint": "564489a17cad90f1f59978e1a40e1c1a15e5aead4dee22193f558353aa549565",
   "role": "standalone",
   "platform": "windows",
   "build": "shipping",
   "program": "Forma-Win64-Shipping.exe",
   "sha256": "<lowercase SHA-256 of the inner executable>",
   "ipc": [2],
-  "source_commit": "08757854380862f5a2c98fd50dee0f594668a987",
+  "source_commit": "<40-hex source revision>",
   "engine": "5.8.4-58902052+++UE5+Release-5.8"
 }
 ```
 
-- **Base IPC 2 by default:** the current reviewed native client (`FormaGame/forma` `08757854380862f5a2c98fd50dee0f594668a987`) implements base IPC 2 (`session.hello`, `session.pending`, `session.ready`, `session.denied`, `session.timeout`, `session.revoked`, `session.failure`, `resource.inspect`, `resource.reload`, `session.stop`). Optional `diagnostics` (`diagnostics.v2.1`) and `diagnostics_sha256` (`6fcc07d8f2fe2e3d369da3150b95b19f043105e7f1f1f47f4fefcafe45d7e50d`) are left unset unless a verified receipt explicitly attests bilateral support.
+- **Base IPC 2 by default:** the historical native client (`FormaGame/forma` `08757854380862f5a2c98fd50dee0f594668a987`) implements base IPC 2 (`session.hello`, `session.pending`, `session.ready`, `session.denied`, `session.timeout`, `session.revoked`, `session.failure`, `resource.inspect`, `resource.reload`, `session.stop`). Optional `diagnostics` (`diagnostics.v2.1`) and `diagnostics_sha256` (`6fcc07d8f2fe2e3d369da3150b95b19f043105e7f1f1f47f4fefcafe45d7e50d`) are left unset unless a verified receipt explicitly attests bilateral support.
 - **Installer handoff compatibility:** a future production installer can write `framework-1/clients.json` entries using the existing `schema: 1` format (`executable`, `sha256`, `contract`, `fingerprint`, `role`, `build`, `ipc`, and optional `diagnostics`/`diagnostics_sha256`, `id`, `platform`, `provenance`, `source_commit`, `engine`, `install_root`).
 
 ### Client selection and lifecycle
@@ -53,7 +51,7 @@ Explicit `--client <id-or-path>`, saved `forma config set client`, `FORMA_CLIENT
 
 ## Rebuilt clients and shutdown
 
-The original built-in digests cover specific historical packages. Use the matching engineering receipt and its independently reviewed SHA-256 for the 06 and 07 builds and each subsequent rebuild. Never reuse the prior digest for a new executable. Register the same path again to retain its ID or use an explicit ID when replacing a moved installation.
+Use the matching engineering receipt and its independently reviewed SHA-256 for each 08A-compatible rebuild. Never reuse the prior digest for a new executable. Register the same path again to retain its ID or use an explicit ID when replacing a moved installation.
 
 ```powershell
 forma client register "C:\Forma\Windows" --receipt "C:\Evidence\client-shipping.json" --receipt-sha256 $ReviewedDigest
@@ -70,7 +68,7 @@ The reviewed IPC 2 game closes through a cancellation with the exact menu-exit m
 ## Acceptance procedure (Windows)
 
 1. Extract the Windows engineering kit (`forma-framework-1.0.0-win64-internal`) to a fresh folder outside any project under a non-elevated account and verify `checksums.sha256`.
-2. Register the packaged standalone game with `forma client register <packaged-dir>` (or with `--receipt` and `--receipt-sha256`). Confirm `forma client info` reports `status: ok`, `IPC: 2 (base)`, and the expected executable SHA-256.
+2. Register the packaged standalone game with `forma client register <packaged-dir> --receipt <file> --receipt-sha256 <digest>`. Confirm `forma client info` reports `status: ok`, `IPC: 2 (base)`, and the expected executable SHA-256.
 3. Run `forma new my-game --offline` under a directory containing spaces and `ë`. Enter the project and run `forma doctor --json`. Require the exact SDK fingerprint, matching declarations, a verified standalone client (`"status": "pass"`), and a valid lock.
 4. Run `forma dev`. Windows launches the inner executable directly with `"-FormaExperience=<absolute path>"` and `"-FormaDev"` and a preconnected private named pipe as the sole inherited handle. Wait for `session.pending` (up to 90s startup, 120s consent window) and approve the project in Forma. Confirm matching nonzero generations and test `/hello`.
 5. Test denial (`consent`, `disabled`, `operator`), timeout (120s), and revocation (`disabled`, `folder`, `policy`, `grants`). Retry in a fresh session.

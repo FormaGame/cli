@@ -2,7 +2,7 @@ use super::*;
 use github::{Response, Transport};
 use serde_json::Value;
 use std::{cell::Cell, collections::BTreeMap, fs};
-const COMMIT: &str = "0b2f3c309419ea5ead47d8eec51a27ebf7aeb620";
+const COMMIT: &str = "3ce455ba26efc8a03b36fda4fb97d134ae236594";
 const PIN: Trust = Trust {
     fixtures: true,
     revoked: false,
@@ -90,6 +90,23 @@ fn pinned_distribution() -> Result<()> {
     );
     let count = api.calls.get();
     let dir = s.config.installations[&v].clone();
+    for path in [
+        "descriptors/server.json",
+        "compatibility/server.json",
+        "schemas/server/control.schema.json",
+        "compatibility/fingerprint.sha256",
+    ] {
+        let path = dir.join(path);
+        let original = fs::read(&path)?;
+        fs::remove_file(&path)?;
+        assert!(s.load(&v).is_err());
+        fs::write(
+            &path,
+            b"ad046f15d70cdcfa1028c1be59e0c8ca17897354c8ab6a79292c47a3414921cc\n",
+        )?;
+        assert!(s.load(&v).is_err());
+        fs::write(&path, original)?;
+    }
     fs::write(dir.join("VERSION"), "corrupt")?;
     assert!(s.load(&v).is_err());
     s.install(&api, request(true, true))?;

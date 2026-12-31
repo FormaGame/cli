@@ -6,11 +6,12 @@ use anyhow::{Context, Result, ensure};
 use std::collections::BTreeMap;
 
 pub type Files = BTreeMap<String, Vec<u8>>;
-pub const NAMES: [&str; 43] = [
+pub const NAMES: [&str; 73] = [
     "README.md",
     "VERSION",
     "compatibility/fingerprint.sha256",
     "compatibility/runtime.json",
+    "compatibility/server.json",
     "conformance/cases.json",
     "descriptors/bindings.json",
     "descriptors/packs.json",
@@ -18,6 +19,7 @@ pub const NAMES: [&str; 43] = [
     "descriptors/registry.json",
     "descriptors/runtime.json",
     "descriptors/semantics.json",
+    "descriptors/server.json",
     "descriptors/work-packages.json",
     "examples/first-project/experience.toml",
     "examples/first-project/packages/hello/client/main.lua",
@@ -29,11 +31,31 @@ pub const NAMES: [&str; 43] = [
     "fixtures/property-values.json",
     "fixtures/reconciliation.json",
     "fixtures/scenarios.json",
+    "fixtures/server/artifact.json",
+    "fixtures/server/artifact.sig",
+    "fixtures/server/client.forma.b64",
+    "fixtures/server/content.json",
+    "fixtures/server/content.sig",
+    "fixtures/server/control.json",
+    "fixtures/server/greybox/server.toml",
+    "fixtures/server/invalid.json",
+    "fixtures/server/server.zip.b64",
+    "fixtures/server/two-player/experience/experience.toml",
+    "fixtures/server/two-player/experience/forma.lock",
+    "fixtures/server/two-player/experience/packages/echo/client/main.lua",
+    "fixtures/server/two-player/experience/packages/echo/package.toml",
+    "fixtures/server/two-player/experience/packages/echo/server/main.lua",
+    "fixtures/server/two-player/experience/packages/echo/shared/topic.lua",
+    "fixtures/server/two-player/operator/access.json",
+    "fixtures/server/two-player/operator/network.json",
+    "fixtures/server/two-player/operator/security.json",
+    "fixtures/server/two-player/server.toml",
     "handoffs/claude-code.md",
     "handoffs/cli-integration.md",
     "handoffs/foundation.md",
     "handoffs/framework.md",
     "handoffs/security.md",
+    "handoffs/server-consumers.json",
     "lua/forma_math.lua",
     "lua/library/forma.lua",
     "protocols/development/v1/README.md",
@@ -44,9 +66,17 @@ pub const NAMES: [&str; 43] = [
     "schemas/consent.schema.json",
     "schemas/permissions.schema.json",
     "schemas/security.schema.json",
+    "schemas/server/access.schema.json",
+    "schemas/server/artifact.schema.json",
+    "schemas/server/content.schema.json",
+    "schemas/server/control.schema.json",
+    "schemas/server/discovery.schema.json",
+    "schemas/server/network.schema.json",
+    "schemas/server/server.schema.json",
     "specs/api.md",
     "specs/migration.md",
     "specs/runtime.md",
+    "specs/server.md",
     "specs/simulation.md",
     "webui/forma.d.ts",
     "webui/methods.json",
@@ -119,48 +149,18 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
-// Distribution names and corresponding source paths in the 01 producer.
-const PUBLIC: [(&str, &str, &str); 13] = [
-    ("api", "schemas/api.json", "schemas/api.json"),
+// SDK 08A-lock.json publicDescriptors and contractSources, keyed by normalized name.
+const PUBLIC: [(&str, &str, &str); 21] = [
+    ("api", "schemas/api.json", "contract/v1/generated/api.json"),
     (
         "bindings",
         "descriptors/bindings.json",
         "contract/v1/generated/bindings.json",
     ),
     (
-        "properties",
-        "descriptors/properties.json",
-        "contract/v1/generated/properties.json",
-    ),
-    (
-        "runtime",
-        "descriptors/runtime.json",
-        "contract/v1/generated/runtime.json",
-    ),
-    (
-        "registry",
-        "descriptors/registry.json",
-        "contract/v1/generated/registry.json",
-    ),
-    (
-        "packs",
-        "descriptors/packs.json",
-        "contract/v1/handoffs/official-packs-interfaces.json",
-    ),
-    (
         "bridge",
         "webui/methods.json",
         "contract/v1/bridge/methods.json",
-    ),
-    (
-        "security",
-        "schemas/security.schema.json",
-        "schemas/security.schema.json",
-    ),
-    (
-        "permissions",
-        "schemas/permissions.schema.json",
-        "schemas/permissions.schema.json",
     ),
     (
         "consent",
@@ -178,9 +178,79 @@ const PUBLIC: [(&str, &str, &str); 13] = [
         "protocols/development/v1/diagnostics.schema.json",
     ),
     (
+        "packs",
+        "descriptors/packs.json",
+        "contract/v1/handoffs/official-packs-interfaces.json",
+    ),
+    (
+        "permissions",
+        "schemas/permissions.schema.json",
+        "schemas/permissions.schema.json",
+    ),
+    (
+        "properties",
+        "descriptors/properties.json",
+        "contract/v1/generated/properties.json",
+    ),
+    (
+        "registry",
+        "descriptors/registry.json",
+        "contract/v1/generated/registry.json",
+    ),
+    (
+        "runtime",
+        "descriptors/runtime.json",
+        "contract/v1/generated/runtime.json",
+    ),
+    (
+        "security",
+        "schemas/security.schema.json",
+        "schemas/security.schema.json",
+    ),
+    (
         "semantics",
         "descriptors/semantics.json",
         "contract/v1/semantics.json",
+    ),
+    (
+        "server.access",
+        "schemas/server/access.schema.json",
+        "schemas/server/access.schema.json",
+    ),
+    (
+        "server.artifact",
+        "schemas/server/artifact.schema.json",
+        "schemas/server/artifact.schema.json",
+    ),
+    (
+        "server.content",
+        "schemas/server/content.schema.json",
+        "schemas/server/content.schema.json",
+    ),
+    (
+        "server.control",
+        "schemas/server/control.schema.json",
+        "schemas/server/control.schema.json",
+    ),
+    (
+        "server.discovery",
+        "schemas/server/discovery.schema.json",
+        "schemas/server/discovery.schema.json",
+    ),
+    (
+        "server.network",
+        "schemas/server/network.schema.json",
+        "schemas/server/network.schema.json",
+    ),
+    (
+        "server.server",
+        "schemas/server/server.schema.json",
+        "schemas/server/server.schema.json",
+    ),
+    (
+        "serverRules",
+        "descriptors/server.json",
+        "contract/v1/server/rules.json",
     ),
 ];
 fn normalize(v: &mut Value) {
@@ -228,6 +298,16 @@ pub fn verify_contract(read: impl Fn(&str) -> Result<Vec<u8>>, source: bool) -> 
         read("compatibility/fingerprint.sha256")? == format!("{hash}\n").as_bytes(),
         "wrong SDK fingerprint file"
     );
+    ensure!(
+        object(&read("compatibility/server.json")?)?
+            == serde_json::json!({
+                "framework":manifest::VERSION,"fingerprint":hash,"management":1,"profile":1,
+                "network":1,"artifact":1,"content":1,"manifest":1,"lock":1,
+                "schemas":["access","artifact","content","control","discovery","network","server"],
+                "runtimeEvidenceRequired":true
+            }),
+        "Framework server compatibility metadata mismatch"
+    );
     let envs = serde_json::json!(["standalone", "client", "server"]);
     ensure!(
         docs["api"]["environments"] == envs
@@ -246,7 +326,7 @@ pub fn file(root: &Path, n: &str) -> Result<Vec<u8>> {
     crate::signing::read(&path, 4 << 20)
 }
 pub fn verify_tree(root: &Path) -> Result<()> {
-    // SHA256(concat(raw SHA256 of each sorted 01 ZIP payload)). This
+    // SHA256(concat(raw SHA256 of each sorted 08A ZIP payload)). This
     // independent pin covers even the files outside the contract fingerprint.
     for entry in walkdir::WalkDir::new(root).follow_root_links(false) {
         let entry = entry?;
@@ -275,8 +355,8 @@ pub fn verify_tree(root: &Path) -> Result<()> {
     }
     ensure!(
         format!("{:x}", h.finalize())
-            == "3d8ebfd9f2b44a2ff686706ff44af66df81c072f037ee64eb327d85cb65861f4",
-        "SDK contents differ from the reviewed 01 archive"
+            == "8fd1d1a073c12211f746985ac55e5233fe49add3669f2d15b0dfdd733f9e1713",
+        "SDK contents differ from the reviewed 08A archive"
     );
     Ok(())
 }

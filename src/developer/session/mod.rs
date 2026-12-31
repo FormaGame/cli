@@ -2,7 +2,7 @@
 #[cfg(test)]
 mod tests;
 #[cfg(windows)]
-mod windows;
+pub(crate) mod windows;
 mod wire;
 use super::sdk::manifest::{FINGERPRINT, VERSION};
 use anyhow::{Context, Result, bail, ensure};

@@ -23,7 +23,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: FormaGame/sdk
-          ref: 0b2f3c309419ea5ead47d8eec51a27ebf7aeb620
+          ref: 3ce455ba26efc8a03b36fda4fb97d134ae236594
           path: .sdk-producer
           persist-credentials: false
       - name: Generate SDK distribution fixtures
@@ -33,16 +33,16 @@ jobs:
           import hashlib, pathlib, subprocess, sys
           run = lambda *args: subprocess.run([sys.executable, "scripts/package.py", *args], check=True)
           run("--check")
-          assets = pathlib.Path("dist/internal/1.0.0")
-          pins = {'manifest.sig': '6d1eb9538a88ddb6177beceb826cab5126c0bba46c2d4e8b14820e5f3fcf6f34', 'forma-sdk-1.0.0.zip': '43e2aec6b620ead218c827b954d1d695e4b3fb516c205afa5dcd6514d3eaa035', 'checksums.sha256': '15e6c191a7b274cad121cac5d77b767d622f344b0f83c6cf02e1758512c5cbba', 'manifest.json': '891985d385a7b5b8bed89f1673aa4d2ed8bfcdbef266bced75b6c26b0c01da0d'}
+          assets = pathlib.Path("dist/framework/1.0.0")
+          pins = {'manifest.sig': '4308590c7796cc5678287a89ea64b777f2f310c530fb79ba2b1b9ce23722fded', 'forma-sdk-1.0.0.zip': '10e8a6cd3bab2ca96d9e5826b72c3e330bdf01fefdc4d6c0f510ddd1793f7441', 'checksums.sha256': '0999e053beae7e098f82d1b38fabcae9b5319af94e570fc01e4b77e706fe2ccf', 'manifest.json': '263ee5451bb670616c81083bcbaed126698d7f930e35f0dd3fcce3b7f20dd170'}
           if {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in assets.iterdir()} != pins:
-              sys.exit("SDK differs from reviewed 01 receipt")
+              sys.exit("SDK differs from reviewed 08A receipt")
           run("--verify", str(assets), "--fixture", "--public-key", pathlib.Path("distribution/fixtures/public.key").read_text().strip(), "--extract", "dist/extracted")
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - run: cargo test --locked --all-targets --all-features
         env:
-          FORMA_SDK_FIXTURES: ${{ github.workspace }}/.sdk-producer/dist/internal/1.0.0
+          FORMA_SDK_FIXTURES: ${{ github.workspace }}/.sdk-producer/dist/framework/1.0.0
           FORMA_SDK_EXTRACTED: ${{ github.workspace }}/.sdk-producer/dist/extracted
       - run: cargo build --release --locked --bin forma
       - name: Exercise the inherited pipe as an unelevated Windows user
@@ -98,6 +98,14 @@ jobs:
               Write-Host "::endgroup::"
               throw "IPC test failed with $($proc.ExitCode)"
             }
+            $script = Join-Path $pwd 'scripts/Test-Server.ps1'
+            $cli = Join-Path $pwd 'target/release/forma.exe'
+            $smoke = Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" `
+              -ArgumentList "-NoProfile -NonInteractive -File `"$script`" -Cli `"$cli`" -ProfileOnly" `
+              -Credential $cred -LoadUserProfile -WorkingDirectory $pwd -Wait -PassThru `
+              -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog
+            Get-Content $stdoutLog
+            if ($smoke.ExitCode -ne 0) { Get-Content $stderrLog; throw 'Private server profile smoke failed' }
             if (Test-Path $stageLog) {
               Write-Host "--- Unelevated Windows IPC stages ---"
               Get-Content -Path $stageLog | Where-Object { $_ -match 'Stage ' } | ForEach-Object { Write-Host $_ }
@@ -133,16 +141,18 @@ jobs:
           kit.mkdir(parents=True)
 
           shutil.copy2("target/release/forma.exe", kit / "forma.exe")
+          shutil.copy2("scripts/Test-Server.ps1", kit)
+          shutil.copy2("docs/server.md", kit)
           shutil.copytree(".sdk-producer/dist/extracted", kit / "sdk/1.0.0")
-          shutil.copytree(".sdk-producer/dist/internal/1.0.0", kit / "sdk-assets/1.0.0")
+          shutil.copytree(".sdk-producer/dist/framework/1.0.0", kit / "sdk-assets/1.0.0")
 
           extracted_files = sorted(
               p.relative_to(kit / "sdk/1.0.0").as_posix()
               for p in (kit / "sdk/1.0.0").rglob("*")
               if p.is_file()
           )
-          if len(extracted_files) != 43:
-              raise SystemExit(f"Expected 43 extracted SDK files, got {len(extracted_files)}")
+          if len(extracted_files) != 73:
+              raise SystemExit(f"Expected 73 extracted SDK files, got {len(extracted_files)}")
 
           instructions = """Forma Framework 1.0.0 - Internal Windows Engineering Kit
           ======================================================
@@ -152,8 +162,10 @@ jobs:
           Contents
           --------
           - forma.exe            Forma CLI 1.0.0 (Windows x64)
-          - sdk/1.0.0/           43 verified Forma SDK 1.0.0 files (auto-discovered beside forma.exe)
+          - sdk/1.0.0/           73 verified Forma SDK 1.0.0 files (auto-discovered beside forma.exe)
           - sdk-assets/1.0.0/    Pinned SDK 1.0.0 distribution assets and fixture signature
+          - Test-Server.ps1      Private server smoke test (requires a separate approved build)
+          - server.md            Profile, artifact and protocol instructions
           - provenance.json      Machine-readable CLI, SDK, and reviewed client provenance
           - checksums.sha256     SHA-256 digests for all files in this kit
 
@@ -175,11 +187,7 @@ jobs:
 
           3. Register a Packaged Forma Client
           -----------------------------------
-          Option A - Original reviewed 03 binaries only. For 06, 07 or rebuilds use option B:
-            forma client register "C:\\Path\\To\\Packaged\\Windows"
-
-          Option B - Local build with an independently verified engineering receipt
-          (or reviewed FormaGame/forma Docs/RuntimeInventory.json):
+          Use a compatible 08A build with an independently verified receipt:
             # Compare against the independent build handoff before trusting this receipt.
             $sha = (Get-FileHash -Algorithm SHA256 "C:\\Path\\To\\receipt.json").Hash.ToLowerInvariant()
             forma client register "C:\\Path\\To\\Packaged\\Windows" --receipt "C:\\Path\\To\\receipt.json" --receipt-sha256 $sha
@@ -231,30 +239,17 @@ jobs:
               },
               "sdk": {
                   "repository": "FormaGame/sdk",
-                  "distribution_commit": "0b2f3c309419ea5ead47d8eec51a27ebf7aeb620",
-                  "tooling_commit": "0d417946ecdbbd6a1fd65f725c04b622d3b94a72",
+                  "distribution_commit": "3ce455ba26efc8a03b36fda4fb97d134ae236594",
+                  "tooling_commit": "3ce455ba26efc8a03b36fda4fb97d134ae236594",
                   "version": "1.0.0",
-                  "fingerprint": "ad046f15d70cdcfa1028c1be59e0c8ca17897354c8ab6a79292c47a3414921cc",
+                  "fingerprint": "564489a17cad90f1f59978e1a40e1c1a15e5aead4dee22193f558353aa549565",
                   "extracted_file_count": len(extracted_files),
                   "assets": asset_hashes,
               },
               "reviewed_clients": {
                   "repository": "FormaGame/forma",
-                  "commit": "08757854380862f5a2c98fd50dee0f594668a987",
-                  "ipc": [2],
-                  "diagnostics_enabled": False,
-                  "builds": [
-                      {
-                          "build": "shipping",
-                          "program": "Forma-Win64-Shipping.exe",
-                          "sha256": "047c844fcb884cd1f35851c2a892de9ef42c8b7cd1859d23111c9a822006cfad",
-                      },
-                      {
-                          "build": "development",
-                          "program": "Forma.exe",
-                          "sha256": "9f3e5de84bfc8f2ae089063f31ba0b5917a789d09f0d24e3c44ffa158f57450f",
-                      },
-                  ],
+                  "builds": [],
+                  "receipt_required": True,
               },
               "diagnostics_extension": {
                   "profile": "diagnostics.v2.1",

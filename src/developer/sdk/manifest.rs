@@ -12,16 +12,16 @@ use std::collections::HashSet;
 
 pub const MAX: u64 = 8 * 1024 * 1024;
 pub const REPO: &str = "FormaGame/sdk";
-const FIXTURE: &str = "b600306cfa76723fdec395e53a9b3d9fdb78b1e2d7a23c32fcbcd2dc6d0c4092";
+pub(crate) const FIXTURE: &str = "b600306cfa76723fdec395e53a9b3d9fdb78b1e2d7a23c32fcbcd2dc6d0c4092";
 // Pinned independently from the sdk-release environment. Applies only to
 // FormaGame/sdk 1.0.0 manifests, never game packages.
-const PUBLIC: &str = "pTspD6+ANfMi4ZS5Y9Q/xZe79dk1/eL+k2gyeeEHkmY=";
+pub(crate) const PUBLIC: &str = "pTspD6+ANfMi4ZS5Y9Q/xZe79dk1/eL+k2gyeeEHkmY=";
 const REVOKED: &[&str] = &[];
 
 pub const VERSION: &str = "1.0.0";
-pub const COMMIT: &str = "0b2f3c309419ea5ead47d8eec51a27ebf7aeb620";
-pub const ZIP_HASH: &str = "43e2aec6b620ead218c827b954d1d695e4b3fb516c205afa5dcd6514d3eaa035";
-pub const FINGERPRINT: &str = "ad046f15d70cdcfa1028c1be59e0c8ca17897354c8ab6a79292c47a3414921cc";
+pub const COMMIT: &str = "3ce455ba26efc8a03b36fda4fb97d134ae236594";
+pub const ZIP_HASH: &str = "10e8a6cd3bab2ca96d9e5826b72c3e330bdf01fefdc4d6c0f510ddd1793f7441";
+pub const FINGERPRINT: &str = "564489a17cad90f1f59978e1a40e1c1a15e5aead4dee22193f558353aa549565";
 pub fn release(s: &str) -> Result<Version> {
     ensure!(
         s == VERSION,

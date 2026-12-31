@@ -288,3 +288,18 @@ pub fn launch(exe: &std::path::Path, version: u8, extra: bool) -> Result<Peer> {
         Ok(peer)
     }
 }
+
+pub(crate) fn operator_sid() -> Result<String> {
+    Ok(identity(unsafe { GetCurrentProcess() })?.user)
+}
+pub(crate) fn verify_operator(pid: u32) -> Result<()> {
+    // Open only a query handle. The pipe itself supplies the peer PID.
+    unsafe {
+        let peer = own(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid))?;
+        ensure!(
+            identity(peer.as_raw_handle())? == identity(GetCurrentProcess())?,
+            "wrong local operator or logon"
+        );
+    }
+    Ok(())
+}

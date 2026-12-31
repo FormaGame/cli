@@ -2,6 +2,10 @@
 
 `forma` is the command-line tool for creating, managing and publishing Forma packages. Use it to build resources, group packages into bundles and manage an experience’s dependencies.
 
+## Set up a local server
+
+Run `forma server new my-server`, enter the new folder and run `forma server validate`. This creates a private Greybox profile with no gameplay packages. Starting it requires a separately approved protocol 1 server build. The previous 08C package is incompatible. See [server setup and troubleshooting](docs/server.md).
+
 ## Start a game
 
 With the Framework **1.0.0** CLI and a registered standalone game installed, run
@@ -14,7 +18,7 @@ forma dev
 
 Approve the project in Forma and try `/hello`. Expect **Greeted** and the log **Welcome to Forma!**. Edit `packages/hello/client/main.lua` and save. The CLI manages the SDK, editor declarations, lock and installed resources. In-game errors are available through `/dev resources errors demo.hello`.
 
-Using a portable engineering kit? Keep `sdk` beside the executable, add its folder to PATH, and [register the verified game build](docs/runtime-integration.md) once. Check the selection with `forma client info`. Windows Shipping integration was exercised by the game team on the preceding CLI. macOS uses manual reload. Without a game, run `forma dev --watch-only` for disk updates.
+Using a portable engineering kit? Keep `sdk` beside the executable, add its folder to PATH, and [register the verified game build](docs/runtime-integration.md) once. Check the selection with `forma client info`. The current SDK requires a matching 08A client receipt. macOS uses manual reload. Without a game, run `forma dev --watch-only` for disk updates.
 
 See [SDK setup and recovery](docs/development.md) and [client integration](docs/runtime-integration.md).
 

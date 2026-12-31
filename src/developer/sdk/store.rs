@@ -237,7 +237,7 @@ impl Store {
         matches(&dir, &assets)?;
         Verified::check(r, assets)
     }
-    pub fn load(&self, v: &str) -> Result<Sdk> {
+    pub(in crate::developer) fn load(&self, v: &str) -> Result<Sdk> {
         let path = self
             .config
             .installations

@@ -1,8 +1,8 @@
 mod check;
 mod client;
 pub(crate) mod recovery;
-mod sdk;
-mod session;
+pub(crate) mod sdk;
+pub(crate) mod session;
 mod templates;
 mod watch;
 use anyhow::{Context, Result, ensure};

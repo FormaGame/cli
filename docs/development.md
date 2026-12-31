@@ -4,7 +4,7 @@ Follow [Start a game](../README.md#start-a-game) with a fresh copy of the engine
 
 ## SDK resolution
 
-`forma new my-game` and live `forma dev` resolve the installed SDK, then the portable `sdk/1.0.0` folder beside the CLI, then verified cache or signed GitHub assets. Use `--offline` to prohibit downloads. The engineering kit contains the 43 reviewed files from FormaGame/sdk commit `0b2f3c309419ea5ead47d8eec51a27ebf7aeb620`. It registers as local. Public fixture signatures cannot authorize a production install.
+`forma new my-game` and live `forma dev` resolve the installed SDK, then the portable `sdk/1.0.0` folder beside the CLI, then verified cache or signed GitHub assets. Use `--offline` to prohibit downloads. The engineering kit contains the 73 reviewed files from FormaGame/sdk commit `3ce455ba26efc8a03b36fda4fb97d134ae236594`. It registers as local. Public fixture signatures cannot authorize a production install.
 
 | Command | Purpose |
 | --- | --- |
@@ -36,9 +36,9 @@ Use a clean checkout at the exact SDK revision above, with Node and Python avail
 
 ```sh
 (cd "$SDK" && python3 scripts/package.py --check &&
- python3 scripts/package.py --verify dist/internal/1.0.0 --fixture \
+ python3 scripts/package.py --verify dist/framework/1.0.0 --fixture \
    --public-key "$(cat distribution/fixtures/public.key)" --extract dist/extracted)
-export FORMA_SDK_FIXTURES="$SDK/dist/internal/1.0.0"
+export FORMA_SDK_FIXTURES="$SDK/dist/framework/1.0.0"
 export FORMA_SDK_EXTRACTED="$SDK/dist/extracted"
 cargo fmt --check
 cargo clippy --locked --all-targets --all-features -- -D warnings

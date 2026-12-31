@@ -7,6 +7,7 @@ pub mod local;
 pub mod manifest;
 pub mod registry;
 mod resolver;
+pub mod server;
 pub mod signing;
 mod transaction;
 mod transport;

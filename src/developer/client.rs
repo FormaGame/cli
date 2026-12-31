@@ -14,40 +14,8 @@ use std::{
 
 const MAX_INVENTORY_BYTES: u64 = 128 << 10;
 const MAX_RECEIPT_BYTES: u64 = 4 << 20;
-const REVIEWED_CLIENT_COMMIT: &str = "08757854380862f5a2c98fd50dee0f594668a987";
+#[cfg(test)]
 const REVIEWED_ENGINE: &str = "5.8.4-58902052+++UE5+Release-5.8";
-
-#[derive(Clone, Copy)]
-struct ReviewedBuild {
-    platform: &'static str,
-    build: &'static str,
-    program: &'static str,
-    sha256: &'static str,
-    commit: &'static str,
-    engine: &'static str,
-}
-
-/// Reviewed standalone binaries pinned from FormaGame/forma 03-receipt.md and
-/// Docs/RuntimeInventory.json at commit 08757854380862f5a2c98fd50dee0f594668a987.
-/// Both implement base IPC 2 only (no diagnostics.v2.1 extension).
-const REVIEWED_BUILDS: &[ReviewedBuild] = &[
-    ReviewedBuild {
-        platform: "windows",
-        build: "shipping",
-        program: "Forma-Win64-Shipping.exe",
-        sha256: "047c844fcb884cd1f35851c2a892de9ef42c8b7cd1859d23111c9a822006cfad",
-        commit: REVIEWED_CLIENT_COMMIT,
-        engine: REVIEWED_ENGINE,
-    },
-    ReviewedBuild {
-        platform: "windows",
-        build: "development",
-        program: "Forma.exe",
-        sha256: "9f3e5de84bfc8f2ae089063f31ba0b5917a789d09f0d24e3c44ffa158f57450f",
-        commit: REVIEWED_CLIENT_COMMIT,
-        engine: REVIEWED_ENGINE,
-    },
-];
 
 #[derive(clap::Args)]
 pub struct Args {
@@ -59,7 +27,7 @@ pub struct Args {
 
 #[derive(clap::Subcommand)]
 enum Action {
-    /// Register a locally packaged Forma client using reviewed provenance or a verified receipt
+    /// Register a locally packaged Forma client using an independently verified receipt
     Register {
         /// Packaged installation directory, bootstrap executable, or inner executable
         path: PathBuf,
@@ -813,45 +781,10 @@ fn verify_provenance(
         });
     }
 
-    // Without an external receipt, match strictly against CLI-pinned reviewed builds.
-    let matched = REVIEWED_BUILDS
-        .iter()
-        .find(|entry| {
-            entry.platform == platform
-                && entry.build == layout.build
-                && (if platform == "windows" {
-                    entry.program.eq_ignore_ascii_case(&layout.program)
-                } else {
-                    entry.program == layout.program
-                })
-                && entry.sha256 == actual_sha256
-        })
-        .with_context(|| {
-            format!(
-                "executable SHA-256 {actual_sha256} does not match a pinned reviewed Framework 1.0.0 {platform} {} client. Supply an independently verified engineering receipt with --receipt <file> --receipt-sha256 <sha256>",
-                layout.build
-            )
-        })?;
-    Ok(Build {
-        id: None,
-        executable: layout.executable.clone(),
-        sha256: actual_sha256.to_owned(),
-        contract: sdk::manifest::VERSION.into(),
-        fingerprint: sdk::manifest::FINGERPRINT.into(),
-        role: "standalone".into(),
-        build: matched.build.into(),
-        platform: Some(matched.platform.into()),
-        ipc: vec![2],
-        diagnostics: None,
-        diagnostics_sha256: None,
-        provenance: Some("reviewed-local".into()),
-        receipt_sha256: None,
-        source_commit: Some(matched.commit.into()),
-        engine: Some(matched.engine.into()),
-        install_root: Some(layout.install_root.clone()),
-    })
+    anyhow::bail!(
+        "No pinned 08A-compatible client. Supply an independently verified engineering receipt with --receipt <file> --receipt-sha256 <sha256>"
+    )
 }
-
 fn lock_inventory(root: &Path) -> Result<File> {
     fs::create_dir_all(root).context("cannot create Forma data directory")?;
     ensure!(sdk::store::safe(root)?, "unsafe Forma data directory");
@@ -969,7 +902,7 @@ fn evaluate_entry(b: &Build, active: bool, project: Option<&Path>) -> Health {
         base.status = "invalid_layout";
         base.detail = Some("registered executable path is not absolute".into());
         base.remediation = Some(format!(
-            "Remove with 'forma client remove {id}' and re-register with 'forma client register <path>'"
+            "Remove with 'forma client remove {id}' and re-register with 'forma client register <path> --receipt <file> --receipt-sha256 <trusted-digest>'"
         ));
         return base;
     }
@@ -988,7 +921,7 @@ fn evaluate_entry(b: &Build, active: bool, project: Option<&Path>) -> Health {
         base.status = "missing";
         base.detail = Some("registered client executable is missing or moved".into());
         base.remediation = Some(format!(
-            "Remove with 'forma client remove {id}' and register the new location with 'forma client register <path>'"
+            "Remove with 'forma client remove {id}' and register the new location with 'forma client register <path> --receipt <file> --receipt-sha256 <trusted-digest>'"
         ));
         return base;
     }
@@ -996,7 +929,7 @@ fn evaluate_entry(b: &Build, active: bool, project: Option<&Path>) -> Health {
         base.status = "missing";
         base.detail = Some("registered client executable cannot be resolved".into());
         base.remediation = Some(format!(
-            "Remove with 'forma client remove {id}' and re-register with 'forma client register <path>'"
+            "Remove with 'forma client remove {id}' and re-register with 'forma client register <path> --receipt <file> --receipt-sha256 <trusted-digest>'"
         ));
         return base;
     };
@@ -1030,7 +963,7 @@ fn evaluate_entry(b: &Build, active: bool, project: Option<&Path>) -> Health {
             base.status = "unreadable";
             base.detail = Some(err.to_string());
             base.remediation = Some(
-                "Check file permissions or re-register with 'forma client register <path>'".into(),
+                "Check file permissions or re-register with 'forma client register <path> --receipt <file> --receipt-sha256 <trusted-digest>'".into(),
             );
             return base;
         }
@@ -1040,7 +973,7 @@ fn evaluate_entry(b: &Build, active: bool, project: Option<&Path>) -> Health {
         base.status = "checksum_mismatch";
         base.detail = Some("client executable checksum changed since registration".into());
         base.remediation = Some(format!(
-            "Re-register with 'forma client register <path>' (using updated --receipt/--receipt-sha256 if rebuilt) or remove with 'forma client remove {id}'"
+            "Re-register with 'forma client register <path> --receipt <file> --receipt-sha256 <trusted-digest>' or remove with 'forma client remove {id}'"
         ));
         return base;
     }
@@ -1087,7 +1020,7 @@ fn select_entry<'a>(inv: &'a Inventory, selected: Option<&str>) -> Result<&'a Bu
             .collect();
         ensure!(
             !matches.is_empty(),
-            "no matching trusted Framework 1.0.0 client for '{sel}'. Register it with 'forma client register <path>' or run 'forma client list'"
+            "no matching trusted Framework 1.0.0 client for '{sel}'. Register it with 'forma client register <path> --receipt <file> --receipt-sha256 <trusted-digest>' or run 'forma client list'"
         );
         ensure!(
             matches.len() == 1,
@@ -1108,7 +1041,7 @@ fn select_entry<'a>(inv: &'a Inventory, selected: Option<&str>) -> Result<&'a Bu
     }
     ensure!(
         !inv.clients.is_empty(),
-        "no trusted Framework 1.0.0 client registered. Register a packaged client with 'forma client register <path>'"
+        "no trusted Framework 1.0.0 client registered. Register a packaged client with 'forma client register <path> --receipt <file> --receipt-sha256 <trusted-digest>'"
     );
     if inv.clients.len() > 1 {
         let ids = inv
@@ -1215,11 +1148,11 @@ fn resolve_from(inv: &Inventory, selected: Option<&str>, project: Option<&Path>)
     }
     ensure!(
         b.executable.is_absolute(),
-        "client '{id}' path is not absolute. Re-register with 'forma client register <path>'"
+        "client '{id}' path is not absolute. Re-register with 'forma client register <path> --receipt <file> --receipt-sha256 <trusted-digest>'"
     );
     ensure!(
         sdk::store::safe(&b.executable)?,
-        "registered client '{id}' is missing or moved. Remove with 'forma client remove {id}' and register the new location with 'forma client register <path>'"
+        "registered client '{id}' is missing or moved. Remove with 'forma client remove {id}' and register the new location with 'forma client register <path> --receipt <file> --receipt-sha256 <trusted-digest>'"
     );
     let exe = b.executable.canonicalize().with_context(|| {
         format!(
@@ -1232,7 +1165,7 @@ fn resolve_from(inv: &Inventory, selected: Option<&str>, project: Option<&Path>)
     );
     ensure!(
         matches_approved_layout(&exe, current_platform(), &b.build),
-        "client '{id}' does not match the approved packaged Unreal executable layout. Re-register with 'forma client register <path>'"
+        "client '{id}' does not match the approved packaged Unreal executable layout. Re-register with 'forma client register <path> --receipt <file> --receipt-sha256 <trusted-digest>'"
     );
     check_native_binary(&exe, false)?;
     let mut image = open_image(&exe)?;
@@ -1483,7 +1416,7 @@ fn execute(action: Action, json_out: bool, emitted_json: &mut bool) -> Result<()
                 );
             } else if rows.is_empty() {
                 println!(
-                    "No clients registered. Register a packaged client with 'forma client register <path>'"
+                    "No clients registered. Register a packaged client with 'forma client register <path> --receipt <file> --receipt-sha256 <trusted-digest>'"
                 );
             } else {
                 for r in &rows {
@@ -1805,7 +1738,7 @@ mod tests {
     }
 
     #[test]
-    fn reviewed_windows_builds_match_base_ipc2_without_diagnostics() -> Result<()> {
+    fn historical_windows_client_needs_compatible_receipt() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let root = tmp.path().join("Packaged");
         let inner = root.join("Forma/Binaries/Win64/Forma-Win64-Shipping.exe");
@@ -1814,19 +1747,16 @@ mod tests {
         let layout = resolve_packaged_layout_for(&root, "windows")?;
         // Unreviewed checksum without receipt must fail
         assert!(verify_provenance(&layout, &"1".repeat(64), "windows", None, None).is_err());
-        // Exact reviewed 03-receipt Shipping checksum succeeds with base IPC 2 and no diagnostics
-        let built = verify_provenance(
-            &layout,
-            "047c844fcb884cd1f35851c2a892de9ef42c8b7cd1859d23111c9a822006cfad",
-            "windows",
-            None,
-            None,
-        )?;
-        assert_eq!(built.ipc, vec![2]);
-        assert!(built.diagnostics.is_none());
-        assert!(built.diagnostics_sha256.is_none());
-        assert_eq!(built.provenance.as_deref(), Some("reviewed-local"));
-        assert_eq!(built.source_commit.as_deref(), Some(REVIEWED_CLIENT_COMMIT));
+        assert!(
+            verify_provenance(
+                &layout,
+                "047c844fcb884cd1f35851c2a892de9ef42c8b7cd1859d23111c9a822006cfad",
+                "windows",
+                None,
+                None,
+            )
+            .is_err()
+        );
         Ok(())
     }
 

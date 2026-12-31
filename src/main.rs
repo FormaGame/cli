@@ -18,6 +18,8 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Install and supervise dedicated servers
+    Server(forma::server::cli::Args),
     /// Manage static registry aliases and package or namespace bindings
     #[command(subcommand)]
     Registry(local::bindings::RegistryCommand),
@@ -108,6 +110,7 @@ fn main() -> Result<std::process::ExitCode> {
         ..Options::default()
     };
     match cli.command {
+        Command::Server(args) => return Ok(forma::server::cli::run(args)),
         Command::Registry(action) => local::bindings::manage(action)?,
         Command::Version { change, path } => forma::version::run(&path, change)?,
         Command::Signing(cmd) => cmd.run()?,

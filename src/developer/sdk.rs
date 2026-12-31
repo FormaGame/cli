@@ -2,7 +2,7 @@ pub(super) mod archive;
 mod editor;
 mod github;
 pub(crate) mod manifest;
-pub(super) mod store;
+pub(crate) mod store;
 #[cfg(test)]
 mod tests;
 use crate::signing::read;
@@ -57,7 +57,7 @@ enum Action {
     /// Refresh editor declarations in the current project
     Link,
 }
-pub(super) fn location() -> Result<PathBuf> {
+pub(crate) fn location() -> Result<PathBuf> {
     let home = || {
         env::var_os("HOME")
             .map(PathBuf::from)
