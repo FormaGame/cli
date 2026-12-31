@@ -117,14 +117,16 @@ jobs:
               Write-Host "::endgroup::"
               throw "IPC test failed with $($proc.ExitCode)"
             }
-            $script = Join-Path $pwd 'scripts/Test-Server.ps1'
+            $script = Join-Path $pwd 'tests/server_profile.ps1'
             $cli = Join-Path $pwd 'target/release/forma.exe'
-            $smoke = Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" `
-              -ArgumentList "-NoProfile -NonInteractive -File `"$script`" -Cli `"$cli`" -Workspace `"$diagDir`" -SdkRoot `"$sdkPath`" -ProfileOnly" `
-              -Credential $cred -LoadUserProfile -WorkingDirectory $pwd -Wait -PassThru `
-              -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog
-            Get-Content $stdoutLog
-            if ($smoke.ExitCode -ne 0) { Get-Content $stderrLog; throw 'Private server profile smoke failed' }
+            foreach ($shellPath in @("$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe", "$PSHOME\pwsh.exe")) {
+              $smoke = Start-Process -FilePath $shellPath `
+                -ArgumentList "-NoProfile -NonInteractive -File `"$script`" -Cli `"$cli`" -Workspace `"$diagDir`" -SdkRoot `"$sdkPath`"" `
+                -Credential $cred -LoadUserProfile -WorkingDirectory $pwd -Wait -PassThru `
+                -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog
+              Get-Content $stdoutLog
+              if ($smoke.ExitCode -ne 0) { Get-Content $stderrLog; throw "Private server profile smoke failed in $shellPath" }
+            }
             if (Test-Path $stageLog) {
               Write-Host "--- Unelevated Windows IPC stages ---"
               Get-Content -Path $stageLog | Where-Object { $_ -match 'Stage ' } | ForEach-Object { Write-Host $_ }

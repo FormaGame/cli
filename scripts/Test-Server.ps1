@@ -22,6 +22,15 @@ $oldTemp = $env:TEMP
 $oldTmp = $env:TMP
 $utf8 = New-Object System.Text.UTF8Encoding($false)
 Write-Host "Evidence directory $folder"
+function Get-ServerSha256([string]$Path) {
+    $algorithm = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $stream = [System.IO.File]::OpenRead($Path)
+        try {
+            return [BitConverter]::ToString($algorithm.ComputeHash($stream)).Replace('-', '')
+        } finally { $stream.Dispose() }
+    } finally { $algorithm.Dispose() }
+}
 function Save-Evidence([string]$Step, $Result) {
     $row = @{ step=$Step; utc=[DateTime]::UtcNow.ToString('o'); result=$Result } | ConvertTo-Json -Compress -Depth 12
     [IO.File]::AppendAllText($evidence, $row + [Environment]::NewLine, $utf8)
@@ -71,7 +80,7 @@ function Test-Instance([string]$Name, [bool]$Resources) {
         if ($exit -ne 1 -or ($denial | ConvertFrom-Json).code -ne 'not_found') { throw 'Expected stale connection rejection' }
         Save-Evidence 'kick' @{ rejected='not_found' }
         $first = Invoke-FormaServer @('logs')
-        $hash = (Get-FileHash -LiteralPath (Join-Path $dir 'server.toml') -Algorithm SHA256).Hash.ToLowerInvariant()
+        $hash = (Get-ServerSha256 (Join-Path $dir 'server.toml')).ToLowerInvariant()
         $null = Invoke-FormaServer @('validate-config',$hash)
         $duplicate = & $Cli server start --timeout 3 --json
         if ($LASTEXITCODE -ne 1 -or "$duplicate" -notmatch 'another server operation') { throw 'Expected supervisor exclusion' }
@@ -113,11 +122,11 @@ try {
     if (Test-Path -LiteralPath $manifest) {
         foreach ($line in Get-Content -LiteralPath $manifest) {
             $expected, $name = $line -split '  ', 2
-            $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $PSScriptRoot $name)).Hash
+            $actual = Get-ServerSha256 (Join-Path $PSScriptRoot $name)
             if ($actual -ne $expected) { throw "Kit checksum mismatch $name" }
         }
     }
-    Save-Evidence 'cli' @{ sha256=(Get-FileHash -LiteralPath $Cli -Algorithm SHA256).Hash }
+    Save-Evidence 'cli' @{ sha256=(Get-ServerSha256 $Cli) }
     & $Cli sdk install --path $SdkRoot
     if ($LASTEXITCODE -ne 0) { throw 'SDK verification failed' }
     if (!$ProfileOnly) {

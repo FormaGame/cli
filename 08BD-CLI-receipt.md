@@ -70,3 +70,11 @@ python3.14 dist/08BD/sdk/scripts/check_resources.py --cli "$PWD/target/release/f
 **Blocked upstream** — Native owner must regenerate SDK consumers and profile readers, package and sign the new direct server and provide independent trust values. Windows owner must run the suite and confirm named pipe ACLs, argument parsing, lease, resource semantics and clean restart on that build.
 
 **Forma Manager handoff** — Reuse the CLI Rust Manager, Profile validation and typed Operation API. Preserve single-supervisor ownership, local operator identity, private trust inputs and generation checks. Surface ambiguous outcomes, require reconciliation and never auto-replay mutations. No Manager work started.
+
+## Unelevated Windows follow-up
+
+[Run 53033005009](https://github.com/FormaGame/cli/actions/runs/53033005009/job/164213792456) at e8c2caf passed Linux and macOS. Windows passed Rust tests, the release build and the inherited pipe harness, then failed in Test-Server.ps1 when the standard user's Windows PowerShell child could not resolve Get-FileHash. The parent uses pwsh. The child uses a different profile and module search environment with -NoProfile. The original log establishes command lookup failure and does not identify a specific missing path. The pipe harness launches native binaries. No other child scripts depended on this command.
+
+The integration script now streams SHA-256 with .NET, disposes both resources on error and preserves uppercase evidence and lowercase native configuration digests. Kit manifest comparison remains case-insensitive. The workflow runs tests/server_profile.ps1 under both Windows PowerShell 5.1 and PowerShell 7 with the temporary credentials and reports native module path membership and Utility module availability. The wrapper rejects administrative execution on Windows, runs the full profile test and checks known vectors, Unicode, spaces, literal brackets, missing-file failure and exclusive reopen.
+
+Local PowerShell 7.7.1 on macOS arm64 passed the SDK install, both profiles and hash regressions. The Unix process snapshot regression and peer harness passed locally and the Linux shutdown failure cleared in the linked run. Use the successful Windows workflow artifact for updated scripts. The local GNU ZIP above records the original implementation only.
