@@ -2,6 +2,7 @@
 [CmdletBinding(DefaultParameterSetName='Native')]
 param(
     [Parameter(Mandatory)][string]$Cli,
+    [string]$Workspace = [Environment]::GetFolderPath('LocalApplicationData'),
     [Parameter(Mandatory,ParameterSetName='Profile')][switch]$ProfileOnly,
     [Parameter(Mandatory,ParameterSetName='Native')][string]$Artifact,
     [Parameter(Mandatory,ParameterSetName='Native')][string]$PublicKey,
@@ -12,7 +13,7 @@ $ErrorActionPreference = 'Stop'
 $Cli = (Resolve-Path -LiteralPath $Cli).Path
 if (!$ProfileOnly) { $Artifact = (Resolve-Path -LiteralPath $Artifact).Path }
 $old = $env:FORMA_DATA_DIR
-$folder = Join-Path $env:LOCALAPPDATA ("Forma smoke " + [char]235 + " " + [guid]::NewGuid().ToString("N"))
+$folder = Join-Path (Resolve-Path -LiteralPath $Workspace).Path ("Forma smoke " + [char]235 + " " + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $folder | Out-Null
 Write-Host "Evidence directory $folder"
 function Invoke-FormaServer([string[]]$Arguments) {

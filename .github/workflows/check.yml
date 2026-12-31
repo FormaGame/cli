@@ -101,7 +101,7 @@ jobs:
             $script = Join-Path $pwd 'scripts/Test-Server.ps1'
             $cli = Join-Path $pwd 'target/release/forma.exe'
             $smoke = Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" `
-              -ArgumentList "-NoProfile -NonInteractive -File `"$script`" -Cli `"$cli`" -ProfileOnly" `
+              -ArgumentList "-NoProfile -NonInteractive -File `"$script`" -Cli `"$cli`" -Workspace `"$diagDir`" -ProfileOnly" `
               -Credential $cred -LoadUserProfile -WorkingDirectory $pwd -Wait -PassThru `
               -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog
             Get-Content $stdoutLog
