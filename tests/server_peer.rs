@@ -5,7 +5,7 @@ fn main() {}
 fn main() -> anyhow::Result<()> {
     if std::env::args()
         .nth(1)
-        .is_some_and(|arg| arg == "/Game/Maps/Greybox")
+        .is_some_and(|arg| arg.starts_with("-FormaProfile="))
     {
         component::peer()
     } else {
@@ -28,15 +28,18 @@ mod component {
         process::{Command, Stdio},
         time::Duration,
     };
-    const FP: &str = "564489a17cad90f1f59978e1a40e1c1a15e5aead4dee22193f558353aa549565";
+    const FP: &str = "988ffbcdd1e26da08e65daed478978c9e800847100c18da7ac03aed13e4504ac";
     fn sha(data: &[u8]) -> String {
         format!("{:x}", Sha256::digest(data))
     }
     pub fn peer() -> Result<()> {
         let profile = env::current_dir()?;
         ensure!(
-            env::args()
-                .any(|a| a == format!("-FormaOperator={}", profile.join("operator").display()))
+            env::args().skip(1).collect::<Vec<_>>()
+                == [
+                    format!("-FormaProfile={}", profile.display()),
+                    "-unattended".into()
+                ]
         );
         ensure!(env::var_os("FAKE_SECRET").is_none());
         if profile.join("fail").exists() {
@@ -46,6 +49,12 @@ mod component {
             std::thread::sleep(Duration::from_secs(10));
             return Ok(());
         }
+        let lease = fs::File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open("runtime/lease")?;
+        lease.try_lock()?;
         let pid = std::process::id();
         let instance = format!("{pid:032x}");
         let path = profile.join("runtime").join(&instance);
@@ -54,12 +63,15 @@ mod component {
         let mut file = tempfile::NamedTempFile::new_in("runtime")?;
         serde_json::to_writer(
             &mut file,
-            &json!({"schema":1,"buildId":"test.peer","profile":"local","framework":"1.0.0","protocols":[1],"fingerprint":FP,"pid":pid,"instance":instance,"endpoint":instance}),
+            &json!({"schema":1,"buildId":if profile.join("second").exists(){"test.second"}else{"test.peer"},"profile":"local","framework":"1.0.0","protocols":[1],"fingerprint":FP,"pid":pid,"instance":instance,"endpoint":instance}),
         )?;
         file.persist("runtime/local.json")?;
         let mut started = false;
         for stream in listener.incoming() {
             let mut s = stream?;
+            if profile.join("crash").exists() {
+                std::process::exit(3)
+            }
             let mut id = 0;
             loop {
                 let mut n = [0; 4];
@@ -73,11 +85,39 @@ mod component {
                 ensure!(req["instance"] == instance && req["id"] == id);
                 let method = req["method"].as_str().unwrap();
                 ensure!((id == 1) == (method == "hello"));
+                let error = match method {
+                    "resources.manage" if profile.join("conflict").exists() => Some("conflict"),
+                    "resources.manage"
+                        if req["body"]["action"] == "reload" && profile.join("busy").exists() =>
+                    {
+                        Some("restart_required")
+                    }
+                    "players.kick" => Some("not_found"),
+                    _ => None,
+                };
+                if let Some(code) = error {
+                    let reply = serde_json::to_vec(
+                        &json!({"kind":"error","code":code,"id":id,"method":method,"instance":instance,"v":1}),
+                    )?;
+                    s.write_all(&(reply.len() as u32).to_le_bytes())?;
+                    s.write_all(&reply)?;
+                    break;
+                }
                 let body = match method {
                     "hello" => {
                         ensure!(req["body"]["fingerprint"] == FP);
-                        json!({"selected":1,"methods":["status","logs.read","readiness","shutdown","restart","resources.list","resources.manage"]})
+                        json!({"selected":1,"methods":["hello","health","stats","config.validate","players.list","players.kick","status","logs.read","readiness","shutdown","restart","resources.list","resources.manage"]})
                     }
+                    "health" => json!({"alive":true,"uptimeMs":3216}),
+                    "stats" => {
+                        json!({"tickUs":3647,"memoryBytes":361033728,"rxBytes":0,"txBytes":0})
+                    }
+                    "players.list" => json!({"players":[]}),
+                    "config.validate" => {
+                        ensure!(req["body"]["sha256"] == sha(&fs::read("server.toml")?));
+                        json!({"valid":true,"issues":[]})
+                    }
+                    "logs.read" if req["body"]["after"] == 1 => json!({"dropped":0,"records":[]}),
                     "status" => {
                         json!({"state":"ready","players":0,"capacity":1,"maintenance":false})
                     }
@@ -141,7 +181,10 @@ mod component {
                 raw.lines().last().context("no result")?,
             )?)
         };
-        let mut zip = zip::ZipWriter::new(fs::File::create(root.join("server.zip"))?);
+        let bundle = root.join("bundle");
+        fs::create_dir(&bundle)?;
+        fs::set_permissions(&bundle, fs::Permissions::from_mode(0o700))?;
+        let mut zip = zip::ZipWriter::new(fs::File::create(bundle.join("server.zip"))?);
         let opts = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Stored);
         let exe = fs::read(env::current_exe()?)?;
@@ -150,8 +193,8 @@ mod component {
         zip.start_file("bin/data", opts)?;
         zip.write_all(b"foo")?;
         zip.finish()?;
-        let bytes = fs::read(root.join("server.zip"))?;
-        let mut doc = json!({"schema":1,"kind":"forma-server","framework":"1.0.0","fingerprint":FP,"buildId":"test.peer","revision":"1".repeat(40),"configuration":"Development",
+        let bytes = fs::read(bundle.join("server.zip"))?;
+        let mut doc = json!({"schema":1,"kind":"forma-server","provenance":{"state":"clean","patchSha256":null,"channel":"engineering"},"framework":"1.0.0","fingerprint":FP,"buildId":"test.peer","revision":"1".repeat(40),"configuration":"Development",
       "engine":{"distribution":"source","revision":"2".repeat(40),"version":"5.8.4","metadata":"fixture","changelist":1},
       "platform":if cfg!(target_os="macos"){"Mac"}else{"Linux"},"architecture":if cfg!(target_arch="aarch64"){"arm64"}else{"x86_64"},
       "requirements":{"os":sysinfo::System::long_os_version(),"dependencies":[],"freeBytes":bytes.len(),"management":1},
@@ -165,9 +208,9 @@ mod component {
         let public = key.public_key().as_ref();
         let sign = |doc: &Value| -> Result<String> {
             let raw = serde_json::to_vec(doc)?;
-            fs::write(root.join("artifact.json"), &raw)?;
+            fs::write(bundle.join("artifact.json"), &raw)?;
             fs::write(
-                root.join("artifact.sig"),
+                bundle.join("artifact.sig"),
                 serde_json::to_vec(
                     &json!({"schema":1,"signature":STANDARD.encode(key.sign(&raw)),"key_id":sha(public),"algorithm":"Ed25519"}),
                 )?,
@@ -179,7 +222,7 @@ mod component {
                 &[
                     "install",
                     "--artifact",
-                    ".",
+                    "bundle",
                     "--public-key",
                     &STANDARD.encode(public),
                     "--manifest-sha256",
@@ -202,8 +245,21 @@ mod component {
             apply(&sign(&bad)?, false)?;
         }
         let pin = sign(&doc)?;
-        fs::write(root.join("artifact.sig"), "{}")?;
+        fs::write(bundle.join("artifact.sig"), "{}")?;
         apply(&pin, false)?;
+        sign(&doc)?;
+        fs::write(bundle.join("unexpected"), "")?;
+        apply(&pin, false)?;
+        fs::remove_file(bundle.join("unexpected"))?;
+        for proof in [
+            json!({"channel":"production","state":"clean","patchSha256":null}),
+            json!({"channel":"engineering","state":"modified","patchSha256":null}),
+            json!({"channel":"engineering","state":"modified","patchSha256":sha(&[])}),
+        ] {
+            let mut bad = doc.clone();
+            bad["provenance"] = proof;
+            apply(&sign(&bad)?, false)?;
+        }
         sign(&doc)?;
         apply(&pin, true)?;
         let store = root.join("store/framework-1/servers");
@@ -219,17 +275,19 @@ mod component {
         run(&["install"], false)?;
         fs::rename(binary.with_extension("old"), &binary)?;
         doc["revision"] = json!("3".repeat(40));
+        apply(&sign(&doc)?, false)?;
+        doc["buildId"] = json!("test.second");
         let next = sign(&doc)?;
-        fs::write(root.join("server.zip"), "truncated")?;
+        fs::write(bundle.join("server.zip"), "truncated")?;
         apply(&next, false)?;
         ensure!(run(&["install"], true)?["manifestSha256"] == pin);
-        fs::write(root.join("server.zip"), &bytes)?;
+        fs::write(bundle.join("server.zip"), &bytes)?;
         run(
             &[
                 "update",
                 "--check",
                 "--artifact",
-                ".",
+                "bundle",
                 "--public-key",
                 &STANDARD.encode(public),
                 "--manifest-sha256",
@@ -279,6 +337,47 @@ mod component {
         profile(&["stop"], false)?;
         fs::write(&discovery, bytes)?;
         profile(&["logs"], true)?;
+        let mut follow = cli(&p, root, &["logs", "--follow"])
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let line = BufReader::new(follow.stdout.take().unwrap())
+            .lines()
+            .next()
+            .context("no log page")??;
+        ensure!(line.contains("loading_world"));
+        // Signal only the live child we started, never a discovery PID.
+        ensure!(unsafe { libc::kill(follow.id() as i32, libc::SIGINT) } == 0);
+        ensure!(follow.wait()?.success());
+        ensure!(profile(&["health"], true)?["alive"] == true);
+        ensure!(profile(&["stats"], true)?["tickUs"] == 3647);
+        ensure!(profile(&["players"], true)?["players"] == json!([]));
+        ensure!(
+            profile(
+                &[
+                    "kick",
+                    "51f8371b-4c9c-40e3-9478-39b95d6a5d55",
+                    "f596f7a1483d4354049909abbcf603cd"
+                ],
+                false
+            )?["code"]
+                == "not_found"
+        );
+        profile(
+            &["validate-config", &sha(&fs::read(p.join("server.toml"))?)],
+            true,
+        )?;
+        fs::write(p.join("busy"), "")?;
+        ensure!(
+            profile(&["resources", "reload", "demo.echo"], false)?["code"] == "restart_required"
+        );
+        fs::remove_file(p.join("busy"))?;
+        fs::write(p.join("conflict"), "")?;
+        let denied = profile(&["resources", "reload", "demo.echo"], false)?;
+        ensure!(
+            denied["code"] == "conflict"
+                && denied["error"].as_str().unwrap().contains("generation")
+        );
+        fs::remove_file(p.join("conflict"))?;
         for action in ["start", "stop", "restart", "ensure", "reload"] {
             ensure!(profile(&["resources", action, "demo.echo"], true)?["generation"] == 8);
         }
@@ -287,7 +386,7 @@ mod component {
             &[
                 "update",
                 "--artifact",
-                ".",
+                "bundle",
                 "--public-key",
                 &STANDARD.encode(public),
                 "--manifest-sha256",
@@ -297,10 +396,11 @@ mod component {
         )?;
         let record = || -> Result<Value> {
             Ok(serde_json::from_slice(&fs::read(
-                p.join("runtime/supervisor.json"),
+                p.join("runtime/.supervisor.json"),
             )?)?)
         };
         ensure!(record()?["digest"] == pin);
+        fs::write(p.join("second"), "")?;
         profile(&["restart"], true)?;
         ensure!(record()?["digest"] == next);
         profile(&["stop"], true)?;
@@ -322,6 +422,52 @@ mod component {
         ensure!(unsafe { libc::kill(foreground.id() as i32, libc::SIGINT) } == 0);
         ensure!(foreground.wait()?.success());
         ensure!(profile(&["status"], true)?["supervisor"] == "inactive");
+        let launch = || -> Result<std::process::Child> {
+            let mut child = cli(&p, root, &["start", "--timeout", "15"])
+                .stdout(Stdio::piped())
+                .spawn()?;
+            let mut out = BufReader::new(child.stdout.as_mut().unwrap()).lines();
+            for _ in 0..4 {
+                let line = out.next().context("failed launch")??;
+                ensure!(!line.contains("error"), "{line}");
+            }
+            Ok(child)
+        };
+        let mut orphan = launch()?;
+        orphan.kill()?;
+        orphan.wait()?;
+        profile(&["start"], false)?;
+        profile(&["restart"], false)?;
+        profile(&["status"], true)?;
+        profile(&["stop"], true)?;
+        let mut unexpected = launch()?;
+        // A direct native exit without acknowledged drain must fail supervision.
+        fs::write(p.join("crash"), "")?;
+        profile(&["status"], false)?;
+        ensure!(!unexpected.wait()?.success());
+        fs::remove_file(p.join("crash"))?;
+        let exe = store.join(format!("installs/1.0.0-{next}/payload/bin/peer"));
+        let mut direct = Command::new(exe)
+            .current_dir(&p)
+            .arg(format!("-FormaProfile={}", p.canonicalize()?.display()))
+            .arg("-unattended")
+            .spawn()?;
+        for _ in 0..100 {
+            if discovery.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        profile(&["status"], true)?;
+        profile(&["start"], false)?;
+        profile(&["restart"], false)?;
+        profile(&["stop"], true)?;
+        ensure!(direct.wait()?.success());
+        ensure!(serde_json::from_slice::<Value>(&fs::read(&discovery)?)?["pid"] == direct.id());
+        fs::set_permissions(&discovery, fs::Permissions::from_mode(0o600))?;
+        let mut recovered = launch()?;
+        profile(&["stop"], true)?;
+        ensure!(recovered.wait()?.success());
         Ok(())
     }
 }

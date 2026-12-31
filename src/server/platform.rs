@@ -167,16 +167,25 @@ mod win {
                     && (*acl).AceCount > 0,
                 "expected private operator ACL"
             );
+            let mut grants = 0;
             for i in 0..(*acl).AceCount {
                 let mut ace = null_mut();
                 ensure!(GetAce(acl, i.into(), &mut ace) != 0, "invalid operator ACL");
                 let allowed = ace.cast::<ACCESS_ALLOWED_ACE>();
+                // Native FOnlyMe denies network logons before granting the operator.
+                if (*allowed).Header.AceType == 1
+                    && IsWellKnownSid((&raw mut (*allowed).SidStart).cast(), WinNetworkSid) != 0
+                {
+                    continue;
+                }
+                grants += 1;
                 ensure!(
                     (*allowed).Header.AceType == 0
                         && EqualSid((&raw mut (*allowed).SidStart).cast(), sid) != 0,
                     "restrict access to the operator SID"
                 );
             }
+            ensure!(grants > 0, "missing operator grant");
         }
         Ok(())
     }
@@ -196,6 +205,61 @@ mod win {
         Ok(Box::new(pipe))
     }
 }
+#[cfg(windows)]
+pub fn birth(pid: u32, exe: &Path) -> Result<Option<u64>> {
+    use std::os::windows::{
+        ffi::OsStringExt,
+        io::{FromRawHandle, OwnedHandle},
+    };
+    use windows_sys::Win32::{
+        Foundation::{ERROR_INVALID_PARAMETER, FILETIME},
+        System::Threading::*,
+    };
+    ensure!(pid != 0, "invalid process identity");
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            let e = std::io::Error::last_os_error();
+            if e.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+                return Ok(None);
+            }
+            return Err(e.into());
+        }
+        let _owned = OwnedHandle::from_raw_handle(handle);
+        let mut times: [FILETIME; 4] = std::mem::zeroed();
+        if GetProcessTimes(
+            handle,
+            &mut times[0],
+            &mut times[1],
+            &mut times[2],
+            &mut times[3],
+        ) == 0
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let mut code = 0;
+        if GetExitCodeProcess(handle, &mut code) == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        if code != 259 {
+            return Ok(None);
+        }
+        let mut image = vec![0u16; 32768];
+        let mut len = image.len() as u32;
+        if QueryFullProcessImageNameW(handle, 0, image.as_mut_ptr(), &mut len) == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let path = std::path::PathBuf::from(std::ffi::OsString::from_wide(&image[..len as usize]));
+        ensure!(
+            path.canonicalize()? == exe.canonicalize()?,
+            "process image mismatch. Refusing to control this PID"
+        );
+        Ok(Some(
+            (u64::from(times[0].dwHighDateTime) << 32) | u64::from(times[0].dwLowDateTime),
+        ))
+    }
+}
+#[cfg(not(windows))]
 pub fn birth(pid: u32, exe: &Path) -> Result<Option<u64>> {
     use sysinfo::*;
     let mut system = System::new();
@@ -220,4 +284,61 @@ pub fn birth(pid: u32, exe: &Path) -> Result<Option<u64>> {
     );
     ensure!(p.start_time() != 0, "unavailable process creation time");
     Ok(Some(p.start_time()))
+}
+
+#[cfg(windows)]
+pub fn windows_family() -> Result<String> {
+    use windows_sys::Win32::System::SystemInformation::*;
+    // RtlGetVersion returns the actual build and product type independently of language.
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn RtlGetVersion(v: *mut OSVERSIONINFOEXW) -> i32;
+    }
+    unsafe {
+        let mut v: OSVERSIONINFOEXW = std::mem::zeroed();
+        v.dwOSVersionInfoSize = size_of_val(&v) as u32;
+        ensure!(
+            RtlGetVersion(&mut v) == 0
+                && v.wProductType == 1
+                && v.dwMajorVersion == 10
+                && v.dwBuildNumber >= 22000,
+            "engineering server requires Windows 11 workstation"
+        );
+        let mut info: SYSTEM_INFO = std::mem::zeroed();
+        GetNativeSystemInfo(&mut info);
+        let arch = info.Anonymous.Anonymous.wProcessorArchitecture;
+        ensure!(
+            arch == if cfg!(target_arch = "x86_64") {
+                PROCESSOR_ARCHITECTURE_AMD64
+            } else {
+                PROCESSOR_ARCHITECTURE_ARM64
+            },
+            "emulated server builds are unsupported"
+        );
+    }
+    Ok("Windows 11".into())
+}
+
+pub fn exists(pid: u32) -> Result<bool> {
+    #[cfg(unix)]
+    {
+        ensure!(pid > 0 && pid <= i32::MAX as u32, "invalid discovery pid");
+        // Signal zero only checks existence and permission.
+        if unsafe { libc::kill(pid as i32, 0) } == 0 {
+            return Ok(true);
+        }
+        Ok(std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH))
+    }
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Threading::*;
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return Ok(std::io::Error::last_os_error().raw_os_error() != Some(87));
+        }
+        let mut code = 0;
+        let ok = GetExitCodeProcess(handle, &mut code);
+        windows_sys::Win32::Foundation::CloseHandle(handle);
+        Ok(ok == 0 || code == 259)
+    }
 }

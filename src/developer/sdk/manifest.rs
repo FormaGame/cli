@@ -19,9 +19,9 @@ pub(crate) const PUBLIC: &str = "pTspD6+ANfMi4ZS5Y9Q/xZe79dk1/eL+k2gyeeEHkmY=";
 const REVOKED: &[&str] = &[];
 
 pub const VERSION: &str = "1.0.0";
-pub const COMMIT: &str = "3ce455ba26efc8a03b36fda4fb97d134ae236594";
-pub const ZIP_HASH: &str = "10e8a6cd3bab2ca96d9e5826b72c3e330bdf01fefdc4d6c0f510ddd1793f7441";
-pub const FINGERPRINT: &str = "564489a17cad90f1f59978e1a40e1c1a15e5aead4dee22193f558353aa549565";
+pub const COMMIT: &str = "bb8ca98a30bea2b4b241f271c77630236acbd1c6";
+pub const ZIP_HASH: &str = "3123477f295b23cbc846c14fe91eca11658059a3deb13364f24e79fd2a50e2f5";
+pub const FINGERPRINT: &str = "988ffbcdd1e26da08e65daed478978c9e800847100c18da7ac03aed13e4504ac";
 pub fn release(s: &str) -> Result<Version> {
     ensure!(
         s == VERSION,

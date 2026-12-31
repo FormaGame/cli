@@ -64,6 +64,20 @@ enum Command {
     Restart,
     /// Query the authenticated native instance
     Status,
+    Health,
+    Readiness,
+    Stats,
+    /// List admitted players with their exact connection IDs
+    Players,
+    /// Remove only the specified player and connection pair
+    Kick {
+        player: String,
+        connection: String,
+    },
+    /// Ask native to validate a staged or current server.toml by digest
+    ValidateConfig {
+        sha256: String,
+    },
     /// Read structured native events
     Logs {
         #[arg(long)]
@@ -203,6 +217,22 @@ fn execute(args: Args, emit: &mut dyn FnMut(Value)) -> Result<()> {
                         }
                         std::thread::sleep(Duration::from_millis(350));
                     }
+                }
+                Command::Health => m.request(&p, Operation::Health)?,
+                Command::Readiness => m.request(&p, Operation::Readiness)?,
+                Command::Stats => m.request(&p, Operation::Stats)?,
+                Command::Players => m.request(&p, Operation::Players)?,
+                Command::Kick { player, connection } => {
+                    m.request(&p, Operation::Kick(player, connection))?
+                }
+                Command::ValidateConfig { sha256 } => {
+                    let report = m.request(&p, Operation::Validate(sha256))?;
+                    ensure!(
+                        report["valid"] == true,
+                        "native configuration issues {}",
+                        report["issues"]
+                    );
+                    report
                 }
                 Command::Status => m.request(&p, Operation::Status)?,
                 Command::Stop => m.request(&p, Operation::Shutdown)?,

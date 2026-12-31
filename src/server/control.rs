@@ -22,6 +22,11 @@ impl Action {
 }
 #[derive(Clone)]
 pub enum Operation {
+    Health,
+    Stats,
+    Players,
+    Kick(String, String),
+    Validate(String),
     Status,
     Readiness,
     Logs(u64),
@@ -39,11 +44,16 @@ pub struct Rejection {
 }
 impl std::fmt::Display for Rejection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "server rejected {} ({}). Check status and permissions before retrying",
-            self.method, self.code
-        )
+        let hint = match self.code.as_str() {
+            "conflict" => "generation changed. Review the current resource list before retrying",
+            "restart_required" => {
+                "live reload is unavailable for this change. Drain and restart the server"
+            }
+            "reload_failed" => "reload failed. Check native logs and readiness before continuing",
+            "timeout" => "outcome unknown. Inspect status before retrying",
+            _ => "check status and permissions before retrying",
+        };
+        write!(f, "server rejected {} ({}). {hint}", self.method, self.code)
     }
 }
 impl std::error::Error for Rejection {}
@@ -65,7 +75,7 @@ impl Session {
             .deadline
             .saturating_duration_since(Instant::now())
             .as_millis()
-            .min(30000) as u64;
+            .min(if method == "hello" { 10000 } else { 30000 }) as u64;
         ensure!(
             timeout > 0,
             "control deadline reached. Re-query before retrying"
@@ -125,6 +135,23 @@ impl Session {
                 b["players"].as_u64() <= b["capacity"].as_u64(),
                 "invalid occupancy"
             ),
+            "players.list" => {
+                for key in ["player", "connection"] {
+                    let mut seen = std::collections::HashSet::new();
+                    ensure!(
+                        b["players"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .all(|v| seen.insert(&v[key])),
+                        "duplicate player or connection identity"
+                    );
+                }
+            }
+            "config.validate" => ensure!(
+                b["valid"] == b["issues"].as_array().unwrap().is_empty(),
+                "inconsistent validation result"
+            ),
             "logs.read" => {
                 let mut after = body["after"].as_u64().unwrap();
                 for r in b["records"].as_array().unwrap() {
@@ -179,6 +206,14 @@ pub fn exchange(
         json!({"versions":[1],"framework":VERSION,"fingerprint":FINGERPRINT}),
     )?;
     match op {
+        Operation::Health => s.call("health", json!({})),
+        Operation::Stats => s.call("stats", json!({})),
+        Operation::Players => s.call("players.list", json!({})),
+        Operation::Kick(player, connection) => s.call(
+            "players.kick",
+            json!({"player":player,"connection":connection}),
+        ),
+        Operation::Validate(sha) => s.call("config.validate", json!({"sha256":sha})),
         Operation::Status => s.call("status", json!({})),
         Operation::Readiness => s.call("readiness", json!({})),
         Operation::Logs(after) => s.call("logs.read", json!({"after":after})),
@@ -197,5 +232,93 @@ pub fn exchange(
         }
         Operation::Shutdown => s.call("shutdown", json!({})),
         Operation::Restart => s.call("restart", json!({})),
+    }
+}
+
+#[cfg(test)]
+mod native_transcript {
+    use super::*;
+    use std::io::{Cursor, Read, Write};
+    struct Pair {
+        expected: Value,
+        out: Vec<u8>,
+        reply: Cursor<Vec<u8>>,
+    }
+    impl Read for Pair {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.reply.read(buf)
+        }
+    }
+    impl Write for Pair {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.out.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            let n = u32::from_le_bytes(self.out[..4].try_into().unwrap()) as usize;
+            assert_eq!(n, self.out.len() - 4);
+            let request = object(&self.out[4..]).unwrap();
+            assert!((1..=30000).contains(&request["timeoutMs"].as_u64().unwrap()));
+            self.expected["timeoutMs"] = request["timeoutMs"].clone();
+            if request["method"] == "hello" {
+                assert_ne!(self.expected["body"]["fingerprint"], FINGERPRINT);
+                assert!(request["timeoutMs"].as_u64().unwrap() <= 10000);
+                self.expected["body"]["fingerprint"] = json!(FINGERPRINT);
+            }
+            assert_eq!(request, self.expected);
+            Ok(())
+        }
+    }
+    #[test]
+    fn replay_independent_08d_pairs() -> Result<()> {
+        let raw = include_str!("../../tests/fixtures/history/control-native.jsonl");
+        assert_eq!(
+            crate::cache::digest(raw.as_bytes()),
+            "5923c17e63563cd2408dc0a7c1d70f31b928b7961ea46be57cd0618bf235ad2d"
+        );
+        let mut seen = std::collections::BTreeSet::new();
+        let mut methods = vec![];
+        for line in raw.lines() {
+            let pair = object(line.as_bytes())?;
+            let q = &pair["request"];
+            let r = &pair["response"];
+            schema::check(&schema::CONTROL, q, "native request")?;
+            let method = q["method"].as_str().unwrap();
+            seen.insert(method.to_owned());
+            let mut body = q["body"].clone();
+            if method == "hello" {
+                // Recorded hello is historical evidence only. Use the real current outgoing body.
+                body = json!({"versions":[1],"framework":VERSION,"fingerprint":FINGERPRINT});
+                methods = r["body"]["methods"].as_array().unwrap().clone();
+            }
+            let bytes = serde_json::to_vec(r)?;
+            let reply = Cursor::new([&(bytes.len() as u32).to_le_bytes()[..], &bytes].concat());
+            let mut session = Session {
+                stream: Box::new(Pair {
+                    expected: q.clone(),
+                    out: vec![],
+                    reply,
+                }),
+                instance: q["instance"].as_str().unwrap().into(),
+                id: q["id"].as_u64().unwrap() - 1,
+                methods: methods.clone(),
+                deadline: Instant::now() + Duration::from_secs(30),
+            };
+            let answer = session.call(method, body);
+            if r["kind"] == "error" {
+                assert_eq!(
+                    answer
+                        .unwrap_err()
+                        .downcast_ref::<Rejection>()
+                        .unwrap()
+                        .code,
+                    r["code"]
+                );
+            } else {
+                assert_eq!(answer?, r["body"]);
+            }
+        }
+        assert_eq!((raw.lines().count(), seen.len()), (22, 13));
+        Ok(())
     }
 }

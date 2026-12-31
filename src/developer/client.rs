@@ -782,7 +782,7 @@ fn verify_provenance(
     }
 
     anyhow::bail!(
-        "No pinned 08A-compatible client. Supply an independently verified engineering receipt with --receipt <file> --receipt-sha256 <sha256>"
+        "No pinned 08BD-compatible client. Supply an independently verified engineering receipt with --receipt <file> --receipt-sha256 <sha256>"
     )
 }
 fn lock_inventory(root: &Path) -> Result<File> {

@@ -2,7 +2,7 @@ use super::*;
 use github::{Response, Transport};
 use serde_json::Value;
 use std::{cell::Cell, collections::BTreeMap, fs};
-const COMMIT: &str = "3ce455ba26efc8a03b36fda4fb97d134ae236594";
+const COMMIT: &str = "bb8ca98a30bea2b4b241f271c77630236acbd1c6";
 const PIN: Trust = Trust {
     fixtures: true,
     revoked: false,

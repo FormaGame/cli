@@ -4,7 +4,7 @@ Follow [Start a game](../README.md#start-a-game) with a fresh copy of the engine
 
 ## SDK resolution
 
-`forma new my-game` and live `forma dev` resolve the installed SDK, then the portable `sdk/1.0.0` folder beside the CLI, then verified cache or signed GitHub assets. Use `--offline` to prohibit downloads. The engineering kit contains the 73 reviewed files from FormaGame/sdk commit `3ce455ba26efc8a03b36fda4fb97d134ae236594`. It registers as local. Public fixture signatures cannot authorize a production install.
+`forma new my-game` and live `forma dev` resolve the installed SDK, then the portable `sdk/1.0.0` folder beside the CLI, then verified cache or signed GitHub assets. Use `--offline` to prohibit downloads. The engineering kit contains the 81 reviewed files from FormaGame/sdk commit `bb8ca98a30bea2b4b241f271c77630236acbd1c6`. It registers as local. Public fixture signatures cannot authorize a production install.
 
 | Command | Purpose |
 | --- | --- |

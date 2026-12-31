@@ -58,7 +58,7 @@ fn schemas_and_transcripts() -> Result<()> {
         (
             "tests/fixtures/ipc/diagnostics.exchange.json",
             include_bytes!("../../../tests/fixtures/ipc/diagnostics.exchange.json").as_slice(),
-            "bff268bb551defb35a702fde67e153c5b809506553b27555c46b03f50289a93a",
+            "645a7905f3b0650c595eb0cac01f88635f0cf185196fcb3fba7afbe315337645",
         ),
     ] {
         assert!(

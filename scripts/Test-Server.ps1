@@ -1,7 +1,8 @@
-# Run from a standard user shell. The smoke test retains isolated evidence.
+# Run as an ordinary Windows user. Never force-kill a PID or alter a supplied installation.
 [CmdletBinding(DefaultParameterSetName='Native')]
 param(
-    [Parameter(Mandatory)][string]$Cli,
+    [string]$Cli = (Join-Path $PSScriptRoot 'forma.exe'),
+    [string]$SdkRoot = (Join-Path $PSScriptRoot 'sdk\1.0.0'),
     [string]$Workspace = [Environment]::GetFolderPath('LocalApplicationData'),
     [Parameter(Mandatory,ParameterSetName='Profile')][switch]$ProfileOnly,
     [Parameter(Mandatory,ParameterSetName='Native')][string]$Artifact,
@@ -11,60 +12,148 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $Cli = (Resolve-Path -LiteralPath $Cli).Path
+$SdkRoot = (Resolve-Path -LiteralPath $SdkRoot).Path
 if (!$ProfileOnly) { $Artifact = (Resolve-Path -LiteralPath $Artifact).Path }
-$old = $env:FORMA_DATA_DIR
-$folder = Join-Path (Resolve-Path -LiteralPath $Workspace).Path ("Forma smoke " + [char]235 + " " + [guid]::NewGuid().ToString("N"))
+$folder = Join-Path (Resolve-Path -LiteralPath $Workspace).Path ("Forma " + [char]235 + " " + [guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $folder | Out-Null
+$evidence = Join-Path $folder 'evidence.jsonl'
+$old = $env:FORMA_DATA_DIR
+$oldTemp = $env:TEMP
+$oldTmp = $env:TMP
+$utf8 = New-Object System.Text.UTF8Encoding($false)
 Write-Host "Evidence directory $folder"
+function Save-Evidence([string]$Step, $Result) {
+    $row = @{ step=$Step; utc=[DateTime]::UtcNow.ToString('o'); result=$Result } | ConvertTo-Json -Compress -Depth 12
+    [IO.File]::AppendAllText($evidence, $row + [Environment]::NewLine, $utf8)
+}
 function Invoke-FormaServer([string[]]$Arguments) {
     $raw = & $Cli server --json @Arguments
-    if ($LASTEXITCODE -ne 0) { throw "CLI failed $raw" }
+    $code = $LASTEXITCODE
     $result = $raw | ConvertFrom-Json
-    if (!$result.ok) { throw "Missing success result $raw" }
+    # Exclude approval parameters, raw errors and player identifiers from shared evidence.
+    $step = $Arguments[0]
+    if ($step -eq 'resources') { $step += '/' + $Arguments[1] }
+    if ($code -ne 0 -or !$result.ok) {
+        Save-Evidence $step @{ failure=$result.code }
+        throw "CLI failed $raw"
+    }
+    if ($step -in 'new','players') { Save-Evidence $step @{ ok=$true } }
+    else { Save-Evidence $step $result }
     return $result
 }
-$process = $null
+function Test-Instance([string]$Name, [bool]$Resources) {
+    $dir = Join-Path $folder $Name
+    $out = Join-Path $folder "$Name-events.jsonl"
+    $err = Join-Path $folder "$Name-stderr.log"
+    $process = $null
+    Push-Location -LiteralPath $dir
+    try {
+        $config = Invoke-FormaServer @('validate','--require-install')
+        if (!$config.valid) { throw 'Invalid profile' }
+        $process = Start-Process -FilePath $Cli -ArgumentList 'server start --json --timeout 180' -WorkingDirectory $dir -RedirectStandardOutput $out -RedirectStandardError $err -PassThru
+        $null = $process.Handle # Retain the exit code with Windows PowerShell 5.1
+        $deadline = [DateTime]::UtcNow.AddSeconds(300)
+        do {
+            if ($process.HasExited) { throw "Startup failed. Inspect $out and $err" }
+            if ([DateTime]::UtcNow -gt $deadline) { throw 'Startup timeout' }
+            Start-Sleep -Milliseconds 500
+        } until (Select-String -LiteralPath $out -SimpleMatch '"ready":true' -Quiet)
+        $live = Invoke-FormaServer @('status')
+        $ready = Invoke-FormaServer @('readiness')
+        $health = Invoke-FormaServer @('health')
+        if ($live.state -ne 'ready' -or !$ready.ready -or !$health.alive) { throw 'Native readiness failed' }
+        $null = Invoke-FormaServer @('stats')
+        $players = Invoke-FormaServer @('players')
+        if (@($players.players).Count -ne 0) { throw 'Use an isolated empty test server' }
+        # Exercise the denial path using a nonexistent, freshly generated pair.
+        $denial = & $Cli server --json kick ([guid]::NewGuid().ToString('D')) ([guid]::NewGuid().ToString('N'))
+        $exit = $LASTEXITCODE
+        if ($exit -ne 1 -or ($denial | ConvertFrom-Json).code -ne 'not_found') { throw 'Expected stale connection rejection' }
+        Save-Evidence 'kick' @{ rejected='not_found' }
+        $first = Invoke-FormaServer @('logs')
+        $hash = (Get-FileHash -LiteralPath (Join-Path $dir 'server.toml') -Algorithm SHA256).Hash.ToLowerInvariant()
+        $null = Invoke-FormaServer @('validate-config',$hash)
+        $duplicate = & $Cli server start --timeout 3 --json
+        if ($LASTEXITCODE -ne 1 -or "$duplicate" -notmatch 'another server operation') { throw 'Expected supervisor exclusion' }
+        Save-Evidence 'duplicate-start' @{ rejected=$true }
+        $catalog = Invoke-FormaServer @('resources','list')
+        if ($Resources) {
+            if ($catalog.resources.resource -notcontains 'demo.echo') { throw 'Missing locked echo resource' }
+            $null = Invoke-FormaServer @('resources','refresh')
+            foreach ($action in 'ensure','restart','stop','start','reload') {
+                $change = Invoke-FormaServer @('resources',$action,'demo.echo')
+                $catalog = Invoke-FormaServer @('resources','list')
+                $entry = $catalog.resources | Where-Object { $_.resource -eq 'demo.echo' }
+                $expected = if ($action -eq 'stop') { 'stopped' } else { 'running' }
+                if ($entry.state -ne $expected -or $entry.generation -ne $change.generation) { throw "Unexpected $action result" }
+            }
+        }
+        $restart = Invoke-FormaServer @('restart')
+        $second = Invoke-FormaServer @('logs')
+        if (!$restart.ready -or !$second.instance -or $first.instance -eq $second.instance) { throw 'Replacement instance not verified' }
+        $null = Invoke-FormaServer @('stop')
+        if (!$process.WaitForExit(40000) -or $process.ExitCode -ne 0) { throw 'Supervisor did not exit cleanly' }
+        $last = Invoke-FormaServer @('status')
+        if ($last.supervisor -ne 'inactive') { throw 'Supervisor record remained after stop' }
+    } finally {
+        try {
+            if ($process -and !$process.HasExited) {
+                & $Cli server stop --profile $Name
+                if (!$process.WaitForExit(40000)) { Write-Warning "Inspect $folder. No forced termination attempted." }
+            }
+        } finally { Pop-Location }
+    }
+}
 Push-Location -LiteralPath $folder
 try {
+    $env:TEMP = $folder
+    $env:TMP = $folder
     $env:FORMA_DATA_DIR = Join-Path $folder 'store'
+    $manifest = Join-Path $PSScriptRoot 'checksums.sha256'
+    if (Test-Path -LiteralPath $manifest) {
+        foreach ($line in Get-Content -LiteralPath $manifest) {
+            $expected, $name = $line -split '  ', 2
+            $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $PSScriptRoot $name)).Hash
+            if ($actual -ne $expected) { throw "Kit checksum mismatch $name" }
+        }
+    }
+    Save-Evidence 'cli' @{ sha256=(Get-FileHash -LiteralPath $Cli -Algorithm SHA256).Hash }
+    & $Cli sdk install --path $SdkRoot
+    if ($LASTEXITCODE -ne 0) { throw 'SDK verification failed' }
     if (!$ProfileOnly) {
         $source = @('--artifact',$Artifact,'--public-key',$PublicKey,'--manifest-sha256',$ManifestSha256)
-        Invoke-FormaServer (@('update','--check') + $source)
-        Invoke-FormaServer (@('install') + $source)
+        $null = Invoke-FormaServer (@('update','--check') + $source)
+        $null = Invoke-FormaServer (@('install') + $source)
+        $null = Invoke-FormaServer @('install')
     }
-    Invoke-FormaServer @('new','local','--port',"$Port")
-    $validation = Invoke-FormaServer @('validate','--profile','local')
-    if (!$validation.valid -or $validation.fingerprint -ne '564489a17cad90f1f59978e1a40e1c1a15e5aead4dee22193f558353aa549565') { throw 'Wrong SDK or profile' }
+    $null = Invoke-FormaServer @('new','northern-lights','--port',"$Port")
+    $null = Invoke-FormaServer @('new','two-player')
+    $fixture = Join-Path $SdkRoot 'fixtures\server\two-player'
+    $target = Join-Path $folder 'two-player'
+    # Copy only the verified SDK fixture into this new disposable profile.
+    foreach ($item in Get-ChildItem -LiteralPath $fixture -File -Recurse) {
+        $rel = $item.FullName.Substring($fixture.Length + 1)
+        $dest = Join-Path $target $rel
+        [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($dest)) | Out-Null
+        [IO.File]::WriteAllBytes($dest,[IO.File]::ReadAllBytes($item.FullName))
+    }
+    $cfg = Join-Path $target 'server.toml'
+    [IO.File]::WriteAllText($cfg,[IO.File]::ReadAllText($cfg).Replace('port = 7777',"port = $Port"),$utf8)
     $listing = Invoke-FormaServer @('list')
-    if ($listing.profiles -notcontains 'local') { throw 'Profile not registered' }
-    Set-Location -LiteralPath (Join-Path $folder 'local')
-    $initial = Invoke-FormaServer @('status')
-    if ($initial.supervisor -ne 'inactive') { throw 'Profile already active' }
-    if ($ProfileOnly) { Write-Host 'Profile checks passed. Native server not exercised.'; return }
-    $out = Join-Path $folder 'events.jsonl'
-    $process = Start-Process -FilePath $Cli -ArgumentList 'server start --json --timeout 120' -WorkingDirectory $pwd.Path -RedirectStandardOutput $out -RedirectStandardError (Join-Path $folder 'stderr.log') -PassThru
-    $deadline = [DateTime]::UtcNow.AddSeconds(180)
-    do {
-        if ($process.HasExited) { throw "Startup failed. Inspect $out" }
-        if ([DateTime]::UtcNow -gt $deadline) { throw 'Startup timeout' }
-        Start-Sleep -Milliseconds 500
-    } until (Select-String -LiteralPath $out -SimpleMatch '"ready":true' -Quiet)
-    $status = Invoke-FormaServer @('status')
-    if ($status.state -ne 'ready') { throw 'Native status not ready' }
-    Invoke-FormaServer @('logs')
-    Invoke-FormaServer @('resources','list')
-    $restart = Invoke-FormaServer @('restart')
-    if (!$restart.ready) { throw 'Replacement not ready' }
-    Invoke-FormaServer @('stop')
-    if (!$process.WaitForExit(40000) -or $process.ExitCode -ne 0) { throw 'Foreground supervisor did not exit cleanly' }
-    $last = Invoke-FormaServer @('status')
-    if ($last.supervisor -ne 'inactive') { throw 'Supervisor record remained after stop' }
-    Write-Host 'Dedicated server smoke passed'
-} finally {
-    if ($process -and !$process.HasExited) {
-        & $Cli server stop --profile local
-        if (!$process.WaitForExit(40000)) { Write-Warning "Inspect $folder before retrying. No forced termination attempted." }
+    foreach ($name in 'northern-lights','two-player') {
+        $validation = Invoke-FormaServer @('validate','--profile',$name)
+        if (!$validation.valid -or $validation.fingerprint -ne '988ffbcdd1e26da08e65daed478978c9e800847100c18da7ac03aed13e4504ac') { throw 'Wrong SDK or profile' }
+        if ($listing.profiles -notcontains $name) { throw 'Profile not registered' }
+        $initial = Invoke-FormaServer @('status','--profile',$name)
+        if ($initial.supervisor -ne 'inactive') { throw 'Profile already active' }
     }
+    if ($ProfileOnly) { Write-Host 'Profile checks passed. Native server not exercised.'; return }
+    Test-Instance 'northern-lights' $false
+    Test-Instance 'two-player' $true
+    Write-Host 'Dedicated server integration passed. No live player was kicked.'
+} finally {
     Pop-Location
     $env:FORMA_DATA_DIR = $old
+    $env:TEMP = $oldTemp
+    $env:TMP = $oldTmp
 }

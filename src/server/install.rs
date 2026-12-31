@@ -30,7 +30,7 @@ impl Source {
             "missing engineering directory"
         );
         let raw=data(&self.directory.join("artifact.json"),4<<20)
-        .context("supply 08A artifact.json, artifact.sig and server.zip. Legacy 08C builds require repackaging")?;
+        .context("supply 08BD artifact.json, artifact.sig and server.zip. Legacy 08C builds require repackaging")?;
         ensure!(
             digest(&raw) == self.digest,
             "artifact.json differs from approved manifest SHA-256"
@@ -65,8 +65,9 @@ impl Source {
 fn compatible(d: &Value) -> Result<()> {
     ensure!(
         d["fingerprint"] == FINGERPRINT,
-        "incompatible SDK. Rebuild server against 08A {FINGERPRINT}"
+        "incompatible SDK. Rebuild server against 08BD {FINGERPRINT}"
     );
+    provenance(d)?;
     let target = match std::env::consts::OS {
         "macos" => "Mac",
         "linux" => "Linux",
@@ -78,6 +79,9 @@ fn compatible(d: &Value) -> Result<()> {
     } else {
         std::env::consts::ARCH
     };
+    #[cfg(windows)]
+    let os = platform::windows_family()?;
+    #[cfg(not(windows))]
     let os = sysinfo::System::long_os_version().context("cannot identify OS")?;
     let req = &d["requirements"];
     ensure!(
@@ -278,6 +282,10 @@ fn inspect(root: &Path, d: &Value, id: &str) -> Result<Installation> {
     }
     ensure!(files.is_empty(), "unexpected files in server installation");
     let executable = base.join(d["entrypoint"].as_str().unwrap());
+    if rows(d).iter().any(|r| r["path"] == "version.json") {
+        let v = object(&data(&base.join("version.json"), 1 << 20)?)?;
+        embedded(d, &v)?;
+    }
     native(&executable)?;
     #[cfg(unix)]
     {
@@ -359,10 +367,34 @@ impl Manager {
     }
     pub fn install(&self, source: Option<&Source>, check: bool) -> Result<Installation> {
         let Some(src) = source else {
-            return self.active()?.context("no approved public 08A server available. Use --artifact DIR --public-key BASE64 --manifest-sha256 SHA from an independent engineering handoff");
+            return self.active()?.context("no approved public 08BD server available. Use --artifact DIR --public-key BASE64 --manifest-sha256 SHA from an independent engineering handoff");
         };
         let _lock = guard(&self.root.join("install.guard"))?;
+        ensure!(
+            store::safe(&src.directory)? && src.directory.is_dir(),
+            "supply a private engineering build directory"
+        );
+        platform::private(&src.directory)
+            .context("restrict the engineering bundle to the operator")?;
+        let mut names = fs::read_dir(&src.directory)?
+            .map(|r| r.map(|e| e.file_name()))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        names.sort();
+        ensure!(
+            names == ["artifact.json", "artifact.sig", "server.zip"],
+            "expected only artifact.json, artifact.sig and server.zip. Unsigned Server-Shipping.* output needs a fresh signed build"
+        );
         let m = src.verified()?;
+        let build = m.doc["buildId"].as_str().unwrap();
+        let index = self.root.join("builds");
+        dir(&index)?;
+        let pin = index.join(digest(build.as_bytes()));
+        if store::safe(&pin)? {
+            ensure!(
+                data(&pin, 64)? == src.digest.as_bytes(),
+                "buildId already pinned to a different manifest. Obtain a unique signed build ID"
+            );
+        }
         let final_path = self.location(&src.digest)?;
         let base = self.root.join("installs");
         dir(&base)?;
@@ -400,7 +432,62 @@ impl Manager {
             fs::rename(stage, &final_path)?;
         }
         let installed = self.installed(&src.digest)?;
+        store::atomic(&pin, src.digest.as_bytes())?;
         store::atomic(&self.root.join("active"), src.digest.as_bytes())?;
         Ok(installed)
     }
+}
+
+pub(super) fn provenance(d: &Value) -> Result<()> {
+    let proof = &d["provenance"];
+    ensure!(
+        proof["channel"] == "engineering",
+        "only independently approved engineering builds are supported. Production trust unavailable"
+    );
+    ensure!(
+        d["revision"] != "0".repeat(40)
+            && d["engine"]["revision"] != "0".repeat(40)
+            && proof["patchSha256"] != "0".repeat(64)
+            && proof["patchSha256"] != digest(&[]),
+        "invalid source revision or patch identity"
+    );
+    if d["platform"] == "Win64" {
+        ensure!(
+            d["configuration"] == "Shipping"
+                && d["entrypoint"] == "Forma/Binaries/Win64/FormaServer-Win64-Shipping-Cmd.exe",
+            "require the signed direct Win64 Shipping Cmd server entrypoint"
+        );
+    }
+    Ok(())
+}
+pub(super) fn embedded(d: &Value, v: &Value) -> Result<()> {
+    for k in [
+        "framework",
+        "buildId",
+        "revision",
+        "platform",
+        "architecture",
+        "configuration",
+    ] {
+        ensure!(
+            v[k] == d[k],
+            "embedded version.json conflicts with signed {k}"
+        );
+    }
+    let exe = rows(d)
+        .iter()
+        .find(|r| r["path"] == d["entrypoint"])
+        .context("unlisted server program")?;
+    ensure!(
+        v["sdkFingerprint"] == d["fingerprint"]
+            && v["engineRevision"] == d["engine"]["revision"]
+            && v["engine"] == d["engine"]["version"]
+            && v["engineChangelist"] == d["engine"]["changelist"]
+            && v["program"] == d["entrypoint"]
+            && v["programSha256"] == exe["sha256"]
+            && v["uncommittedChanges"] == (d["provenance"]["state"] == "modified")
+            && v.get("provenance").is_none_or(|x| x == &d["provenance"]),
+        "embedded version.json identity conflicts with signed build"
+    );
+    Ok(())
 }

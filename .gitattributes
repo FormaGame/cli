@@ -2,3 +2,4 @@
 *.py text eol=lf
 *.json text eol=lf
 src/server/contract/server.toml text eol=lf
+*.jsonl text eol=lf

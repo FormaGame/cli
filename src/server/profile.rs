@@ -1,4 +1,6 @@
 use super::*;
+#[path = "settings.rs"]
+mod settings;
 use crate::{
     archive::Project,
     cache::digest,
@@ -166,7 +168,20 @@ impl Profile {
             !store::safe(&self.root.join("server.json"))?,
             "legacy server.json conflicts with server.toml. Move it aside after manual migration"
         );
-        for n in DIRS {
+        for n in [
+            "selection.json",
+            "permissions.json",
+            "config",
+            "access.json",
+            "network.json",
+            "security.json",
+        ] {
+            ensure!(
+                !store::safe(&self.root.join(n))?,
+                "misplaced {n}. Use reviewed operator pins"
+            );
+        }
+        for n in DIRS.into_iter().chain(["staged"]) {
             let path = self.root.join(n);
             if store::safe(&path)? {
                 ensure!(path.is_dir(), "{n}: expected directory");
@@ -224,13 +239,16 @@ impl Profile {
             "server.toml.admission.whitelist must match mode and include priority IDs"
         );
         let mut order = vec![];
-        let mut caps = BTreeMap::new();
+        let mut graph_info = Graph::default();
         let roots = doc["resources"]["start"].as_array().unwrap();
         let empty = doc["experience"] == "none";
         ensure!(
             empty == roots.is_empty() && empty == (doc["resources"]["lockSha256"] == "none"),
             "server.toml.resources: set start and lockSha256 together with experience"
         );
+        if empty && self.root.join("experience").exists() {
+            exact(&self.root.join("experience"), std::iter::empty())?;
+        }
         if !empty {
             let base = self.root.join("experience");
             let bytes = data(&base.join("forma.lock"), 1 << 20)
@@ -239,28 +257,10 @@ impl Profile {
                 doc["resources"]["lockSha256"] == digest(&bytes),
                 "server.toml.resources.lockSha256: review and pin exact experience/forma.lock bytes"
             );
-            (order, caps) = graph(&base, &bytes, roots)?;
+            graph_info = graph(&base, &bytes, roots)?;
+            order = graph_info.order.clone();
         }
-        for key in ["network", "access", "security"] {
-            let path = self.root.join("operator").join(format!("{key}.json"));
-            let present = store::safe(&path)?;
-            let bytes = if present {
-                protected(&path).with_context(|| format!("protect operator/{key}.json"))?;
-                data(&path, if key == "network" { 49152 } else { 1 << 20 })?
-            } else {
-                vec![]
-            };
-            ensure!(
-                doc["operator"][key] == digest(&bytes),
-                "server.toml.operator.{key}: verify operator/{key}.json and pin its SHA-256"
-            );
-            if present {
-                let v = object(&bytes).map_err(|_| {
-                    anyhow::anyhow!("operator/{key}.json: expected unique-key JSON object")
-                })?;
-                policy(key, &v, &caps)?;
-            }
-        }
+        settings::validate(&self.root.join("operator"), &doc["operator"], &graph_info)?;
         let data_dir = self.root.join("data");
         let need = if doc["storage"]["mode"] == "persistent" {
             doc["storage"]["quotaMiB"].as_u64().unwrap() << 20
@@ -299,7 +299,37 @@ fn protected(path: &Path) -> Result<()> {
     Ok(())
 }
 type Caps = BTreeMap<String, Vec<String>>;
-fn graph(base: &Path, bytes: &[u8], roots: &[Value]) -> Result<(Vec<String>, Caps)> {
+#[derive(Default)]
+struct Graph {
+    order: Vec<String>,
+    caps: Caps,
+    providers: BTreeMap<String, String>,
+}
+
+fn exact<'a>(root: &Path, names: impl Iterator<Item = &'a str>) -> Result<()> {
+    let mut expected = BTreeSet::new();
+    for name in names {
+        let path = Path::new(name);
+        for parent in path.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+            expected.insert(parent.to_owned());
+        }
+        regular(&root.join(path)).with_context(|| format!("missing or unsafe {name}"))?;
+    }
+    for entry in walkdir::WalkDir::new(root)
+        .min_depth(1)
+        .follow_root_links(false)
+    {
+        let item = entry?;
+        ensure!(
+            store::safe(item.path())? && expected.remove(item.path().strip_prefix(root)?),
+            "unexpected entry in {}. Restore the exact approved inventory",
+            root.display()
+        );
+    }
+    ensure!(expected.is_empty(), "missing approved files");
+    Ok(())
+}
+fn graph(base: &Path, bytes: &[u8], roots: &[Value]) -> Result<Graph> {
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Experience {
@@ -319,6 +349,24 @@ fn graph(base: &Path, bytes: &[u8], roots: &[Value]) -> Result<(Vec<String>, Cap
             && exp.sources.len() == lock.package.len(),
         "experience.toml does not match lock. Run forma install --frozen"
     );
+    let installed = base.join("resources");
+    let live = store::safe(&installed)?;
+    let retained = store::safe(&base.join("packages"))?;
+    if live {
+        ensure!(installed.is_dir(), "expected installed directory");
+        let entries = fs::read_dir(&installed)?
+            .map(|e| e.map(|f| f.file_name()))
+            .collect::<std::io::Result<BTreeSet<_>>>()?;
+        ensure!(
+            entries
+                == lock
+                    .package
+                    .iter()
+                    .map(|r| std::ffi::OsString::from(&r.id))
+                    .collect(),
+            "installed graph differs from forma.lock. Restore with forma install --frozen"
+        );
+    }
     let mut graph = BTreeMap::new();
     let mut caps = Caps::new();
     for p in &lock.package {
@@ -330,20 +378,46 @@ fn graph(base: &Path, bytes: &[u8], roots: &[Value]) -> Result<(Vec<String>, Cap
             p.id
         );
         crate::manifest::safe_path(&p.origin)?;
-        let mut path = base.to_owned();
-        for n in p.origin.split('/') {
-            path.push(n);
-            ensure!(store::safe(&path)?, "missing source for {}", p.id);
-        }
-        let project = Project::load(&path)?;
+        let load = |rel: &str, installed: bool| -> Result<Project> {
+            let mut path = base.to_owned();
+            for part in rel.split('/') {
+                path.push(part);
+                ensure!(
+                    store::safe(&path)? && path.is_dir(),
+                    "missing or linked package {}",
+                    p.id
+                );
+            }
+            let project = Project::load(&path)?;
+            if installed {
+                exact(&path, project.names().map(String::as_str))?;
+            } else {
+                for file in project.names() {
+                    regular(&path.join(file))?;
+                }
+            }
+            ensure!(
+                project.checksum()? == p.checksum,
+                "{} checksum differs from forma.lock ({rel})",
+                p.id
+            );
+            Ok(project)
+        };
+        let project = if live {
+            if retained {
+                load(&p.origin, false)?;
+            }
+            load(&format!("resources/{}", p.id), true)?
+        } else {
+            load(&p.origin, false)?
+        };
         let m = project.manifest();
         ensure!(
             m.package.id == p.id
                 && m.package.version == p.version
                 && m.package.kind == p.kind
                 && m.artifact_role.is_none()
-                && m.dependencies.keys().eq(p.dependencies.iter())
-                && project.checksum()? == p.checksum,
+                && m.dependencies.keys().eq(p.dependencies.iter()),
             "{}: package metadata, dependencies or checksum differ from forma.lock",
             p.id
         );
@@ -410,7 +484,22 @@ fn graph(base: &Path, bytes: &[u8], roots: &[Value]) -> Result<(Vec<String>, Cap
         }
     }
     caps.retain(|k, _| order.contains(k));
-    Ok((order, caps))
+    let providers = lock
+        .package
+        .iter()
+        .filter(|p| {
+            caps.contains_key(&p.id)
+                && roots
+                    .iter()
+                    .any(|r| *r == p.id || graph[r.as_str().unwrap()].contains(&p.id))
+        })
+        .map(|p| (p.id.clone(), p.version.clone()))
+        .collect();
+    Ok(Graph {
+        order,
+        caps,
+        providers,
+    })
 }
 static KNOWN: std::sync::LazyLock<BTreeSet<String>> = std::sync::LazyLock::new(|| {
     serde_json::from_str(include_str!("contract/capabilities.json")).unwrap()

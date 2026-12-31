@@ -6,7 +6,7 @@ use anyhow::{Context, Result, ensure};
 use std::collections::BTreeMap;
 
 pub type Files = BTreeMap<String, Vec<u8>>;
-pub const NAMES: [&str; 73] = [
+pub const NAMES: [&str; 81] = [
     "README.md",
     "VERSION",
     "compatibility/fingerprint.sha256",
@@ -39,6 +39,7 @@ pub const NAMES: [&str; 73] = [
     "fixtures/server/control.json",
     "fixtures/server/greybox/server.toml",
     "fixtures/server/invalid.json",
+    "fixtures/server/maintenance.json",
     "fixtures/server/server.zip.b64",
     "fixtures/server/two-player/experience/experience.toml",
     "fixtures/server/two-player/experience/forma.lock",
@@ -46,9 +47,16 @@ pub const NAMES: [&str; 73] = [
     "fixtures/server/two-player/experience/packages/echo/package.toml",
     "fixtures/server/two-player/experience/packages/echo/server/main.lua",
     "fixtures/server/two-player/experience/packages/echo/shared/topic.lua",
+    "fixtures/server/two-player/experience/resources/demo.echo/client/main.lua",
+    "fixtures/server/two-player/experience/resources/demo.echo/package.toml",
+    "fixtures/server/two-player/experience/resources/demo.echo/server/main.lua",
+    "fixtures/server/two-player/experience/resources/demo.echo/shared/topic.lua",
     "fixtures/server/two-player/operator/access.json",
+    "fixtures/server/two-player/operator/config/demo.echo/rules.json",
+    "fixtures/server/two-player/operator/config/demo.echo/server.json",
     "fixtures/server/two-player/operator/network.json",
     "fixtures/server/two-player/operator/security.json",
+    "fixtures/server/two-player/operator/selection.json",
     "fixtures/server/two-player/server.toml",
     "handoffs/claude-code.md",
     "handoffs/cli-integration.md",
@@ -149,7 +157,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
-// SDK 08A-lock.json publicDescriptors and contractSources, keyed by normalized name.
+// SDK 08BD-lock.json publicDescriptors and contractSources, keyed by normalized name.
 const PUBLIC: [(&str, &str, &str); 21] = [
     ("api", "schemas/api.json", "contract/v1/generated/api.json"),
     (
@@ -326,7 +334,7 @@ pub fn file(root: &Path, n: &str) -> Result<Vec<u8>> {
     crate::signing::read(&path, 4 << 20)
 }
 pub fn verify_tree(root: &Path) -> Result<()> {
-    // SHA256(concat(raw SHA256 of each sorted 08A ZIP payload)). This
+    // SHA256(concat(raw SHA256 of each sorted 08BD ZIP payload)). This
     // independent pin covers even the files outside the contract fingerprint.
     for entry in walkdir::WalkDir::new(root).follow_root_links(false) {
         let entry = entry?;
@@ -355,8 +363,8 @@ pub fn verify_tree(root: &Path) -> Result<()> {
     }
     ensure!(
         format!("{:x}", h.finalize())
-            == "8fd1d1a073c12211f746985ac55e5233fe49add3669f2d15b0dfdd733f9e1713",
-        "SDK contents differ from the reviewed 08A archive"
+            == "f2c79a8d85b51061840710942e6efca120ab3f24a61b49ddc219dcb7c1da4076",
+        "SDK contents differ from the reviewed 08BD archive"
     );
     Ok(())
 }

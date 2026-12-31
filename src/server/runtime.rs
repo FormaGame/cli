@@ -23,6 +23,9 @@ impl Record {
     fn write(&self, p: &Profile) -> Result<()> {
         store::atomic(&p.record(), &serde_json::to_vec(self)?)
     }
+    fn exit_identity(&self) -> Value {
+        json!({"pid":self.pid,"birth":self.birth,"instance":self.instance,"digest":self.digest})
+    }
     fn alive(&self, i: &Installation) -> Result<bool> {
         ensure!(
             self.pid > 0 && self.digest == i.digest,
@@ -43,7 +46,7 @@ impl Profile {
         self.root.join("runtime")
     }
     fn record(&self) -> PathBuf {
-        self.runtime().join("supervisor.json")
+        self.runtime().join(".supervisor.json")
     }
     fn discovery(&self) -> PathBuf {
         self.runtime().join(format!("{}.json", self.name))
@@ -62,11 +65,7 @@ impl Profile {
         Ok(Some(r))
     }
     fn discover(&self, r: &Record, i: &Installation) -> Result<Value> {
-        let file = self.discovery();
-        platform::private(&file)
-            .context("native discovery missing or unprotected. Check protocol 1 support")?;
-        let d = object(&data(&file, 4096)?)?;
-        schema::check(&schema::DISCOVERY, &d, "native discovery")?;
+        let d = self.discovery_data()?;
         ensure!(
             d["profile"] == self.name
                 && d["pid"] == r.pid
@@ -155,17 +154,33 @@ impl Manager {
         dir(&p.runtime())?;
         let _lock = guard(&p.runtime().join("control.guard"))?;
         let status = matches!(op, Operation::Status);
-        let Some(mut r) = p.read_record()? else {
-            ensure!(
-                status && !store::safe(&p.discovery())?,
-                "no supervised instance. Verify discovery and use forma server start"
-            );
-            return Ok(json!({"supervisor":"inactive"}));
+        let record = p.read_record()?;
+        let owned = supervised(p)?;
+        let tracked = record.as_ref().map(|r| (r.pid, r.birth));
+        let mut r = match record {
+            Some(old)
+                if !owned && leased(p)? && !old.alive(&self.running_image(&old.digest)?)? =>
+            {
+                self.direct(p)?
+            }
+            Some(old) => old,
+            None if leased(p)? => self.direct(p)?,
+            None if status => {
+                return Ok(
+                    json!({"supervisor":if store::safe(&p.discovery())?{"stale"}else{"inactive"}}),
+                );
+            }
+            None => bail!("no live instance. Run forma server start"),
         };
         let i = self.running_image(&r.digest)?;
         if !r.alive(&i)? {
             ensure!(status, "server exited. Check logs before restarting");
             return Ok(json!({"supervisor":"stale"}));
+        }
+        if !owned && !r.ready && leased(p)? {
+            let d = p.discover(&r, &i)?;
+            r.instance = Some(d["instance"].as_str().unwrap().into());
+            r.ready = true;
         }
         if !r.ready && status {
             return Ok(json!({"supervisor":"initializing"}));
@@ -175,26 +190,57 @@ impl Manager {
             "waiting for authenticated readiness. Retry after startup"
         );
         let restart = matches!(op, Operation::Restart);
+        ensure!(
+            !restart || owned,
+            "restart requires a live supervisor. Stop this direct or orphaned instance, then use forma server start"
+        );
+        ensure!(leased(p)?, "native lease missing. Refusing control");
         let stop = matches!(op, Operation::Shutdown | Operation::Restart);
         ensure!(
             !r.draining
                 || matches!(
                     op,
-                    Operation::Status | Operation::Logs(_) | Operation::Readiness
+                    Operation::Status
+                        | Operation::Logs(_)
+                        | Operation::Readiness
+                        | Operation::Stats
+                        | Operation::Health
                 ),
             "draining. Wait for exit"
         );
-        let deadline = Instant::now() + Duration::from_secs(if stop { r.grace } else { 30 });
+        let deadline = Instant::now() + Duration::from_secs(30);
         let log_page = matches!(op, Operation::Logs(_));
-        let (instance, mut reply) = p.query(&r, &i, op, deadline)?;
+        let mutation = matches!(
+            op,
+            Operation::Manage(..) | Operation::Refresh | Operation::Kick(..)
+        ) || stop;
+        let (instance, mut reply) = match p.query(&r, &i, op, deadline) {
+            Ok(pair) => pair,
+            Err(e) if mutation => {
+                let until = Instant::now() + Duration::from_secs(10);
+                let state = p.query(&r, &i, Operation::Status, until).ok().map(|v| v.1);
+                let generations = p
+                    .query(&r, &i, Operation::Resources, until)
+                    .ok()
+                    .map(|v| v.1);
+                return Err(e.context(format!("No automatic retry. Review fresh status {} and generations {} before issuing another command",state.unwrap_or(Value::Null),generations.unwrap_or(Value::Null))));
+            }
+            Err(e) => return Err(e),
+        };
         if log_page {
             reply["instance"] = json!(instance);
         }
         if stop {
             r.draining = true;
             r.restart = restart;
-            r.write(p)?;
-            while r.alive(&i)? {
+            if tracked == Some((r.pid, r.birth)) {
+                r.write(p)?;
+            }
+            drop(_lock);
+            let deadline = Instant::now() + Duration::from_secs(r.grace.max(10));
+            while r.alive(&i)?
+                || (leased(p)? && p.read_record()?.is_none_or(|v| v.instance == r.instance))
+            {
                 ensure!(
                     Instant::now() < deadline,
                     "grace expired after drain acknowledgement. Inspect the server. No forced termination attempted"
@@ -202,8 +248,23 @@ impl Manager {
                 thread::sleep(POLL);
             }
             reply["supervisor"] = json!("process_exited");
+            if owned && wait_restart {
+                // Only the supervisor can observe the child exit code. Never infer
+                // clean shutdown from a disappearing pipe or a released lease.
+                let ack = p.runtime().join(".clean-exit.json");
+                let until = Instant::now() + Duration::from_secs(10);
+                loop {
+                    if store::safe(&ack)? && object(&data(&ack, 4096)?)? == r.exit_identity() {
+                        break;
+                    }
+                    ensure!(
+                        Instant::now() < until,
+                        "clean exit unconfirmed. Inspect supervisor and profile logs"
+                    );
+                    thread::sleep(POLL);
+                }
+            }
             if restart && wait_restart {
-                drop(_lock);
                 let until = Instant::now() + Duration::from_secs(120);
                 while Instant::now() < until {
                     if let Some(next) = p.read_record()?
@@ -216,7 +277,7 @@ impl Manager {
                         return Ok(confirmed);
                     }
                     ensure!(
-                        guard(&p.runtime().join("lease")).is_err(),
+                        supervised(p)?,
                         "supervisor exited without a replacement. Check logs and run forma server start"
                     );
                     thread::sleep(POLL);
@@ -240,23 +301,30 @@ impl Manager {
             (1..=3600).contains(&timeout.as_secs()),
             "choose a startup timeout of 1 to 3600 seconds"
         );
-        let _lease = guard(&p.runtime().join("lease"))?;
+        let _supervisor = guard(&p.runtime().join("supervisor.lock"))?;
+        let mut prior = None;
         loop {
             ensure!(!cancel(), "launch cancelled");
             let setup = guard(&p.runtime().join("control.guard"))?;
+            ensure!(
+                !leased(p)?,
+                "native lease is held. Inspect forma server status before launching another instance"
+            );
             if let Some(old) = p.read_record()? {
                 let i = self.installed(&old.digest)?;
                 p.clean(&old, &i)?;
             }
-            ensure!(
-                !store::safe(&p.discovery())?,
-                "untracked native discovery. Verify exit and move stale discovery aside"
-            );
+            p.retire_untracked()?;
             let config = p.validate()?;
             for name in profile::DIRS {
                 dir(&p.root.join(name))?;
             }
             let i = self.install(None, false)?;
+            ensure!(
+                config.config["experience"] == "none"
+                    || p.root.join("experience/resources").is_dir(),
+                "source-only experience. Run forma install --frozen from experience before launching"
+            );
             let address = config.address;
             let port=UdpSocket::bind(address).with_context(||{
                 format!("cannot bind {address}. Stop the other listener or choose another server.toml.port")
@@ -280,26 +348,44 @@ impl Manager {
                 "HOME",
                 "LOCALAPPDATA",
                 "USERPROFILE",
+                "APPDATA",
+                "ProgramData",
+                "ProgramFiles",
+                "ProgramFiles(x86)",
+                "SystemDrive",
+                "NUMBER_OF_PROCESSORS",
+                "PROCESSOR_ARCHITECTURE",
+                "COMPUTERNAME",
+                "USERNAME",
+                "LANG",
+                "LC_ALL",
             ] {
                 if let Some(v) = std::env::var_os(key) {
                     cmd.env(key, v);
                 }
             }
-            cmd.arg(config.config["map"].as_str().unwrap())
-                .arg(format!("-Port={}", address.port()))
-                .arg("-unattended")
-                .arg("-log");
-            let arg = |flag: &str, rel: &str| {
-                let mut v = std::ffi::OsString::from(flag);
-                v.push(p.root.join(rel));
-                v
-            };
-            cmd.arg(arg("-abslog=", "logs/server.log"))
-                .arg(arg("-FormaOperator=", "operator"))
-                .arg(arg("-FormaSaved=", "data"));
-            if config.config["experience"] != "none" {
-                cmd.arg(arg("-FormaExperience=", "experience"));
+            #[cfg(unix)]
+            {
+                let mut arg = std::ffi::OsString::from("-FormaProfile=");
+                arg.push(&p.root);
+                cmd.arg(arg);
             }
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                let path = p.root.to_str().context("profile path must be Unicode")?;
+                let path = path.strip_prefix(r"\\?\").unwrap_or(path);
+                ensure!(
+                    path.as_bytes().get(1) == Some(&b':') && !path.contains(['"', '\n', '\r']),
+                    "use a local Windows profile directory"
+                );
+                // FParse needs the quote after '='. No shell or untrusted switches.
+                cmd.raw_arg(format!("-FormaProfile=\"{path}\""));
+                if let Some(root) = std::env::var_os("SystemRoot") {
+                    cmd.env("PATH", PathBuf::from(root).join("System32"));
+                }
+            }
+            cmd.arg("-unattended");
             #[cfg(unix)]
             {
                 use std::os::unix::process::CommandExt;
@@ -349,8 +435,13 @@ impl Manager {
                         "startup timeout. Verify protocol 1 discovery, map, resources and networking"
                     );
                     if store::safe(&p.discovery())? {
+                        ensure!(leased(p)?, "discovery appeared without a native lease");
                         let (id, reply) = p.query(&r, &i, Operation::Readiness, until)?;
                         if r.instance.is_none() {
+                            ensure!(
+                                prior.as_ref() != Some(&id),
+                                "native instance reused across restart"
+                            );
                             r.instance = Some(id);
                             r.write(p)?;
                         }
@@ -389,6 +480,7 @@ impl Manager {
                     return Err(e);
                 }
             };
+            prior = r.instance.clone();
             let schedule = config.config["shutdown"]["restartUTC"].as_array().unwrap();
             if !self.wait(p, &mut child, &r, &i, schedule, cancel, emit)? {
                 return Ok(());
@@ -440,6 +532,14 @@ impl Manager {
             last = last.max(now);
             thread::sleep(POLL);
         };
+        let until = Instant::now() + Duration::from_secs(r.grace.max(10));
+        while leased(p)? {
+            ensure!(
+                Instant::now() < until,
+                "native lease remained held after exit. Replacement cancelled"
+            );
+            thread::sleep(POLL);
+        }
         let release = Instant::now() + Duration::from_secs(r.grace + 31);
         let _lock = loop {
             match guard(&p.runtime().join("control.guard")) {
@@ -464,7 +564,101 @@ impl Manager {
             code.success() && record.draining,
             "unexpected native exit ({code}). Check profile logs"
         );
+        store::atomic(
+            &p.runtime().join(".clean-exit.json"),
+            &serde_json::to_vec(&record.exit_identity())?,
+        )?;
         emit(json!({"supervisor":"stopped"}));
         Ok(record.restart && !cancel())
+    }
+}
+
+// Probe without creating or retaining native ownership. Unreal opens with
+// share mode zero and DELETE_ON_CLOSE. A leftover unlocked file is harmless.
+fn leased(p: &Profile) -> Result<bool> {
+    let path = p.runtime().join("lease");
+    match File::open(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        #[cfg(windows)]
+        Err(e) if e.raw_os_error() == Some(32) => Ok(true),
+        Err(e) => Err(e.into()),
+        Ok(file) => {
+            regular(&path)?;
+            match file.try_lock() {
+                Ok(()) => Ok(false),
+                Err(std::fs::TryLockError::WouldBlock) => Ok(true),
+                Err(e) => Err(e.into()),
+            }
+        }
+    }
+}
+fn supervised(p: &Profile) -> Result<bool> {
+    match guard(&p.runtime().join("supervisor.lock")) {
+        Ok(_) => Ok(false),
+        Err(e)
+            if matches!(
+                e.downcast_ref::<std::fs::TryLockError>(),
+                Some(std::fs::TryLockError::WouldBlock)
+            ) =>
+        {
+            Ok(true)
+        }
+        Err(e) => Err(e),
+    }
+}
+impl Manager {
+    // A direct launch has no supervisor record. Only attach to a live native
+    // lease whose kernel image, pipe, discovery and approved installation agree.
+    fn direct(&self, p: &Profile) -> Result<Record> {
+        ensure!(
+            leased(p)?,
+            "no live native lease. Check status or run forma server start"
+        );
+        let d = p.discovery_data()?;
+        let i = self.install(None, false)?;
+        let pid = u32::try_from(d["pid"].as_u64().unwrap())?;
+        let v = p.validate()?;
+        let r = Record {
+            pid,
+            birth: platform::birth(pid, &i.executable)?.context("direct process exited")?,
+            digest: i.digest.clone(),
+            instance: Some(d["instance"].as_str().unwrap().into()),
+            grace: v.config["shutdown"]["graceSeconds"].as_u64().unwrap(),
+            config: v.digest,
+            draining: false,
+            restart: false,
+            ready: true,
+        };
+        p.discover(&r, &i)?;
+        Ok(r)
+    }
+}
+impl Profile {
+    fn discovery_data(&self) -> Result<Value> {
+        let file = self.discovery();
+        regular(&file)?;
+        platform::private(&file).context("native discovery must be operator-only")?;
+        let d = object(&data(&file, 4096)?)?;
+        schema::check(&schema::DISCOVERY, &d, "native discovery")?;
+        ensure!(
+            d["profile"] == self.name
+                && d["fingerprint"] == FINGERPRINT
+                && d["protocols"].as_array().unwrap().contains(&json!(1)),
+            "incompatible native profile or SDK. Use the signed maintenance build"
+        );
+        Ok(d)
+    }
+    fn retire_untracked(&self) -> Result<()> {
+        if !store::safe(&self.discovery())? {
+            return Ok(());
+        }
+        let d = self.discovery_data()?;
+        let pid = u32::try_from(d["pid"].as_u64().unwrap())?;
+        ensure!(
+            !platform::exists(pid)? && !leased(self)? && self.discovery_data()? == d,
+            "untracked active or changed discovery. Inspect the native instance first"
+        );
+        fs::remove_file(self.discovery())?;
+        Ok(())
     }
 }

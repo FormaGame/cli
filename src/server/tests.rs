@@ -49,6 +49,11 @@ fn conformance() -> Result<()> {
             )?
         );
     }
+    let maintenance = object(&fs::read(root.join("maintenance.json"))?)?;
+    schema::check(&schema::ACCESS, &maintenance["access"]["valid"], "access")?;
+    for bad in maintenance["access"]["invalid"].as_array().unwrap() {
+        assert!(schema::check(&schema::ACCESS, bad, "access").is_err());
+    }
     let dir = root.join("artifact.json");
     let source = Source {
         directory: root,
@@ -105,6 +110,9 @@ fn profiles() -> Result<()> {
     assert_eq!(profile.validate()?.order, ["demo.echo"]);
     assert_eq!(m.list()?, ["greybox", "two-player"]);
     for file in [
+        "operator/config/demo.echo/server.json",
+        "operator/selection.json",
+        "experience/resources/demo.echo/server/main.lua",
         "operator/security.json",
         "experience/forma.lock",
         "experience/packages/echo/server/main.lua",
@@ -115,6 +123,25 @@ fn profiles() -> Result<()> {
         assert!(profile.validate().is_err());
         fs::write(path, bytes)?;
     }
+    let extra = profile.root.join("operator/permissions.json");
+    fs::write(&extra, "{}")?;
+    assert!(profile.validate().is_err());
+    fs::remove_file(extra)?;
+    fs::rename(
+        profile.root.join("experience/packages"),
+        temp.path().join("saved"),
+    )?;
+    assert_eq!(profile.validate()?.order, ["demo.echo"]);
+    let other = profile.root.join("experience/resources/demo.echo/other");
+    fs::write(&other, "")?;
+    assert!(profile.validate().is_err());
+    fs::remove_file(other)?;
+    fs::remove_file(
+        profile
+            .root
+            .join("experience/resources/demo.echo/server/main.lua"),
+    )?;
+    assert!(profile.validate().is_err());
     Ok(())
 }
 
@@ -176,4 +203,35 @@ fn reject_malformed_or_unnegotiated_replies() {
         denied.downcast_ref::<Rejection>().unwrap().code,
         "unauthorized"
     );
+}
+
+#[test]
+fn signed_windows_identity_and_version() -> Result<()> {
+    let Some(root) = std::env::var_os("FORMA_SDK_EXTRACTED").map(PathBuf::from) else {
+        return Ok(());
+    };
+    let mut d = object(&fs::read(root.join("fixtures/server/artifact.json"))?)?;
+    d["configuration"] = json!("Shipping");
+    assert!(install::provenance(&d).is_err());
+    d["entrypoint"] = json!("Forma/Binaries/Win64/FormaServer-Win64-Shipping-Cmd.exe");
+    d["requiredFiles"][0]["path"] = d["entrypoint"].clone();
+    schema::check(&schema::ARTIFACT, &d, "manifest")?;
+    install::provenance(&d)?;
+    let mut v = json!({"framework":d["framework"],"buildId":d["buildId"],"revision":d["revision"],"platform":d["platform"],"architecture":d["architecture"],"configuration":d["configuration"],"sdkFingerprint":d["fingerprint"],"engineRevision":d["engine"]["revision"],"engine":d["engine"]["version"],"engineChangelist":d["engine"]["changelist"],"program":d["entrypoint"],"programSha256":d["requiredFiles"][0]["sha256"],"uncommittedChanges":false});
+    install::embedded(&d, &v)?;
+    for k in v.as_object().unwrap().keys() {
+        let mut bad = v.clone();
+        bad[k] = Value::Null;
+        assert!(install::embedded(&d, &bad).is_err(), "{k}");
+    }
+    d["provenance"] =
+        json!({"channel":"engineering","state":"modified","patchSha256":"a".repeat(64)});
+    schema::check(&schema::ARTIFACT, &d, "manifest")?;
+    install::provenance(&d)?;
+    assert!(install::embedded(&d, &v).is_err());
+    v["uncommittedChanges"] = json!(true);
+    install::embedded(&d, &v)?;
+    d["provenance"]["channel"] = json!("production");
+    assert!(schema::check(&schema::ARTIFACT, &d, "manifest").is_err());
+    Ok(())
 }

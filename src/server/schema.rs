@@ -1,4 +1,4 @@
-//! Closed JSON Schema vocabulary emitted by 08A server_schema.py and policy.py.
+//! Closed JSON Schema vocabulary emitted by 08BD server_schema.py and policy.py.
 //! Schemas are compiled into the CLI, never loaded from a server or package.
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;

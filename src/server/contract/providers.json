@@ -1,0 +1,357 @@
+{
+  "replacements": {
+    "attribute.set": {
+      "grants": [
+        "attributes.edit",
+        "hooks.replace"
+      ],
+      "roles": [
+        "server"
+      ]
+    },
+    "camera.change": {
+      "grants": [
+        "camera.control",
+        "hooks.replace"
+      ],
+      "roles": [
+        "client"
+      ]
+    },
+    "character.respawn": {
+      "grants": [
+        "character.control",
+        "hooks.replace"
+      ],
+      "roles": [
+        "server"
+      ]
+    },
+    "character.spawn": {
+      "grants": [
+        "character.control",
+        "hooks.replace"
+      ],
+      "roles": [
+        "server"
+      ]
+    },
+    "clothing.equip": {
+      "grants": [
+        "clothing.edit",
+        "hooks.replace"
+      ],
+      "roles": [
+        "server"
+      ]
+    },
+    "damage.apply": {
+      "grants": [
+        "damage.apply",
+        "hooks.replace"
+      ],
+      "roles": [
+        "server"
+      ]
+    },
+    "entity.create": {
+      "grants": [
+        "entities.create",
+        "hooks.replace"
+      ],
+      "roles": [
+        "server"
+      ]
+    },
+    "entity.transform": {
+      "grants": [
+        "entities.edit",
+        "hooks.replace"
+      ],
+      "roles": [
+        "server"
+      ]
+    },
+    "health.change": {
+      "grants": [
+        "health.control",
+        "hooks.replace"
+      ],
+      "roles": [
+        "server"
+      ]
+    },
+    "health.incapacitate": {
+      "grants": [
+        "health.control",
+        "hooks.replace"
+      ],
+      "roles": [
+        "server"
+      ]
+    },
+    "instance.move": {
+      "grants": [
+        "hooks.replace",
+        "instances.control"
+      ],
+      "roles": [
+        "server"
+      ]
+    },
+    "movement.change": {
+      "grants": [
+        "hooks.replace",
+        "movement.control"
+      ],
+      "roles": [
+        "server"
+      ]
+    },
+    "player.possess": {
+      "grants": [
+        "hooks.replace",
+        "player.possess"
+      ],
+      "roles": [
+        "server"
+      ]
+    },
+    "player.teleport": {
+      "grants": [
+        "hooks.replace",
+        "player.control"
+      ],
+      "roles": [
+        "server"
+      ]
+    },
+    "server.announce": {
+      "grants": [
+        "hooks.replace",
+        "server.admin"
+      ],
+      "roles": [
+        "server"
+      ]
+    },
+    "server.kick": {
+      "grants": [
+        "hooks.replace",
+        "server.admin"
+      ],
+      "roles": [
+        "server"
+      ]
+    },
+    "status.apply": {
+      "grants": [
+        "hooks.replace",
+        "status.control"
+      ],
+      "roles": [
+        "server"
+      ]
+    },
+    "travel.request": {
+      "grants": [
+        "hooks.replace",
+        "travel.transfer"
+      ],
+      "roles": [
+        "server"
+      ]
+    },
+    "vehicle.enter": {
+      "grants": [
+        "hooks.replace",
+        "vehicles.control"
+      ],
+      "roles": [
+        "server"
+      ]
+    },
+    "vehicle.handling": {
+      "grants": [
+        "hooks.replace",
+        "vehicles.tune"
+      ],
+      "roles": [
+        "server"
+      ]
+    },
+    "vehicle.repair": {
+      "grants": [
+        "hooks.replace",
+        "vehicles.control"
+      ],
+      "roles": [
+        "server"
+      ]
+    },
+    "weapon.equip": {
+      "grants": [
+        "hooks.replace",
+        "weapons.control"
+      ],
+      "roles": [
+        "server"
+      ]
+    },
+    "weapon.projectile": {
+      "grants": [
+        "hooks.replace",
+        "weapons.control"
+      ],
+      "roles": [
+        "server"
+      ]
+    },
+    "weather.change": {
+      "grants": [
+        "environment.control",
+        "hooks.replace"
+      ],
+      "roles": [
+        "server"
+      ]
+    },
+    "world.transition": {
+      "grants": [
+        "hooks.replace",
+        "world.transition"
+      ],
+      "roles": [
+        "server"
+      ]
+    }
+  },
+  "slots": {
+    "camera": {
+      "grants": [
+        "camera.control",
+        "features.provide"
+      ],
+      "roles": [
+        "client"
+      ]
+    },
+    "combat": {
+      "grants": [
+        "features.provide",
+        "weapons.control"
+      ],
+      "roles": [
+        "server"
+      ]
+    },
+    "controller": {
+      "grants": [
+        "features.provide",
+        "player.possess"
+      ],
+      "roles": [
+        "server"
+      ]
+    },
+    "damage": {
+      "grants": [
+        "damage.apply",
+        "features.provide"
+      ],
+      "roles": [
+        "server"
+      ]
+    },
+    "hud": {
+      "grants": [
+        "features.provide",
+        "hud.control"
+      ],
+      "roles": [
+        "client"
+      ]
+    },
+    "input": {
+      "grants": [
+        "features.provide",
+        "input.bind"
+      ],
+      "roles": [
+        "client"
+      ]
+    },
+    "interaction": {
+      "grants": [
+        "features.provide",
+        "prompts.show"
+      ],
+      "roles": [
+        "client"
+      ]
+    },
+    "map": {
+      "grants": [
+        "features.provide",
+        "world.transition"
+      ],
+      "roles": [
+        "server"
+      ]
+    },
+    "minimap": {
+      "grants": [
+        "features.provide",
+        "map.markers"
+      ],
+      "roles": [
+        "client"
+      ]
+    },
+    "movement": {
+      "grants": [
+        "features.provide",
+        "movement.control"
+      ],
+      "roles": [
+        "server"
+      ]
+    },
+    "respawn": {
+      "grants": [
+        "character.control",
+        "features.provide"
+      ],
+      "roles": [
+        "server"
+      ]
+    },
+    "selection": {
+      "grants": [
+        "character.control",
+        "features.provide"
+      ],
+      "roles": [
+        "server"
+      ]
+    },
+    "voice": {
+      "grants": [
+        "features.provide",
+        "voice.control"
+      ],
+      "roles": [
+        "server"
+      ]
+    },
+    "weather": {
+      "grants": [
+        "environment.control",
+        "features.provide"
+      ],
+      "roles": [
+        "server"
+      ]
+    }
+  }
+}
