@@ -270,7 +270,7 @@ jobs:
           kit_files = sorted(
               p.relative_to(kit).as_posix()
               for p in kit.rglob("*")
-              if p.is_file() and p.name != "checksums.sha256"
+              if p.is_file() and p != kit / "checksums.sha256"
           )
           checksum_lines = [f"{sha256(kit / rel)}  {rel}" for rel in kit_files]
           (kit / "checksums.sha256").write_bytes(("\n".join(checksum_lines) + "\n").encode("utf-8"))
@@ -284,6 +284,8 @@ jobs:
                   raise SystemExit(f"Kit checksum verification failed for {rel}")
           if sorted(recorded.keys()) != kit_files:
               raise SystemExit("Kit checksum manifest does not match kit file list")
+          if "sdk-assets/1.0.0/checksums.sha256" not in recorded:
+              raise SystemExit("Missing SDK checksum file in kit manifest")
 
           with tempfile.TemporaryDirectory() as tmp:
               work = pathlib.Path(tmp)
