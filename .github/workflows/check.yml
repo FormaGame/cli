@@ -207,6 +207,7 @@ jobs:
           For server testing run .\\Test-Server.ps1 -ProfileOnly here first.
           See server.md for the signed engineering bundle and full Test-Server.ps1 command.
           Add -RestartCycles 50 to that command for the C6-C8 regression run.
+          Include -Reliability for idle CPU, restart queries and test supervisor loss.
 
           2. Install Locally
           ------------------

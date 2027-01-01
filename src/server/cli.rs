@@ -198,12 +198,23 @@ fn execute(args: Args, emit: &mut dyn FnMut(Value)) -> Result<()> {
                 }
                 Command::Logs { follow, mut after } => {
                     let stop = interrupt()?;
-                    let mut instance = None;
+                    let mut reader = m.log_reader(&p, None);
+                    let mut delay = 100;
+                    let mut outage = None;
+                    let pause = |ms| {
+                        for _ in 0..ms / 50 {
+                            if stop() {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                    };
                     loop {
-                        let page = match m.log_page(
-                            &p,
+                        if stop() {
+                            return Ok(());
+                        }
+                        let page = match reader.page(
                             after,
-                            instance.as_ref().and_then(Value::as_str),
                             Instant::now() + Duration::from_secs(30),
                             &stop,
                         ) {
@@ -217,23 +228,38 @@ fn execute(args: Args, emit: &mut dyn FnMut(Value)) -> Result<()> {
                                         || e.downcast_ref::<Rejection>()
                                             .is_some_and(|r| r.code == "busy")) =>
                             {
-                                std::thread::sleep(Duration::from_millis(150));
+                                pause(150);
+                                continue;
+                            }
+                            Err(e)
+                                if follow
+                                    && e.downcast_ref::<Failure>()
+                                        == Some(&Failure::Unavailable)
+                                    && outage.get_or_insert_with(Instant::now).elapsed()
+                                        < Duration::from_secs(2) =>
+                            {
+                                pause(250);
                                 continue;
                             }
                             Err(e) => return Err(e),
                         };
-                        instance = Some(page["instance"].clone());
+                        outage = None;
                         let records = page["records"].as_array().unwrap();
                         if let Some(row) = records.last() {
                             after = row["sequence"].as_u64().unwrap();
                         }
+                        delay = if records.is_empty() {
+                            (delay * 2).min(800)
+                        } else {
+                            100
+                        };
                         if !records.is_empty() || page["dropped"] != 0 || !follow {
-                            emit(page.clone());
+                            emit(page);
                         }
                         if !follow || stop() {
                             return Ok(());
                         }
-                        std::thread::sleep(Duration::from_millis(350));
+                        pause(delay);
                     }
                 }
                 Command::Health => m.request(&p, Operation::Health)?,

@@ -72,16 +72,25 @@ Native owns `runtime/lease`. Hold `runtime/supervisor.lock` across restarts and 
 
 Read private `runtime/<profile>.json`. Check the approved build, process image and creation time, pipe server PID, operator, instance and protocol. Connect to `\\.\pipe\forma-<endpoint>` on Windows. Protocol 1 uses a four-byte little-endian length and at most 65536 UTF-8 JSON bytes. Send hello first and keep one request outstanding. A fresh ready response is required after replacement. For direct launches or a lost supervisor, use status then stop and start under supervision. Never relaunch on a lost response. A resource restart cycles running code. Reload asks the host to accept new files and may require a full restart if players are connected or policy, capabilities or client files changed.
 
+### Package paths and recovery
+
+Run `forma add ./packages/echo` or `forma add packages/echo` inside the experience. Both write `packages/echo` into the manifest and lock. Windows also accepts `.\packages\echo`. Use portable relative names beneath packages/ even if the parent workspace contains Unicode. Linked paths and parent traversal are refused. For a matching legacy pair starting with `./packages/`, CLI validation and frozen installation preserve the original bytes. For a native consumer requiring canonical origins, explicitly re-add the same reviewed source while stopped, review the manifest and lock diff, pin the new lock SHA-256 in server.toml, install frozen and validate before launch.
+
+During restart, status may report `initializing`. Draining reads can return `busy`. After supervisor loss, use `forma server stop` on the surviving server. Following authenticated drain and confirmed exit, the CLI reacquires supervisor.lock then control.guard and retires only the matching record. A replacement, uncertain identity or damaged state requires inspection. Never delete the native lease. Wait for `inactive` and check both locks and lease absence before offline edits.
+
 ### Long-running Rust consumers
 
 Use a worker per profile and pass a monotonic deadline and a cancellation callback to `Manager::request_until`. The existing `request` method remains available. Keep `supervise` on a separate worker with its own stop signal and forward events promptly. Never hold a UI lock or a second copy of control.guard across these calls. The CLI serializes each full transaction with the profile's control.guard. Live tickets under runtime/.control-wait give waiting clients a turn before a new poll. The next admission reclaims unlocked tickets, including those left by an interrupted process. External tools must still honor control.guard.
 
-Use `Manager::log_page` with zero and no instance for a new stream. Keep the returned instance with the last sequence, even for an empty page. Pass both into subsequent calls. Release the worker between polls. Log following retries temporary contention and ends explicitly with `instance_replaced` when another instance takes over. Start a new stream with a zero cursor. A stopped server returns `unavailable`.
+For a long-lived stream, keep one `manager.log_reader(&profile, None)` on the profile worker. Call `reader.page(after, deadline, &cancel)` starting at zero and advance only to the last returned sequence. The reader binds the instance before sending the next request. To resume a saved cursor, pass its instance as `Some(instance)`. Drop the reader on retirement, cancellation, profile switch or replacement so Windows releases its read handle. No control guard or connection is held between pages. Each page checks the signed installation, file identity, lease, process birth and control peer. The CLI backs off from 100 to 800 ms for empty pages and retries transport unavailability for up to two seconds between attempts.
+
+The stateless API remains available. Use `Manager::log_page` with zero and no instance for a new stream. Keep the returned instance with the last sequence, even for an empty page. Pass both into subsequent calls. Release the worker between polls. Log following retries temporary contention and ends explicitly with `instance_replaced` when another instance takes over. Start a new stream with a zero cursor. A stopped server returns `unavailable`.
 
 Downcast errors to `forma::server::Rejection` for native codes and `forma::server::Failure` for local categories. The latter exposes `code()` for JSON clients. Use the following recovery rules.
 
 | Code | Response |
 | --- | --- |
+| `not_found` | A typed `Rejection`. A valid lifecycle target was absent from the complete catalog, or the runtime rejected the target. Refresh the list and check the ID. |
 | `busy` | Back off and coalesce reads. Control admission waits up to ten seconds or the caller deadline. |
 | `timeout`, `cancelled` | Stop waiting. Check status and generations before considering another mutation. Cancellation during admission prevents dispatch. An in-flight transaction can finish under its original deadline. |
 | `instance_replaced` | Discard prior cursors and generations and authenticate a new session. |
@@ -130,3 +139,13 @@ pwsh.exe -NoProfile -File .\Test-Server.ps1 -ProfileOnly
 ```
 
 The two-player profile runs a log reader during status and demo.echo restart, checks that a new manage.restart event arrives, then restarts the host and checks cursor retirement and a different ready instance. Each cycle starts a fresh reader. Keep the printed evidence directory and follow logs private. Report any failed cycle with its supervisor stage. The test never stops a process using a PID read from a file.
+
+### C9–C13 regression
+
+Use the same isolated bundle and approval values as above, with no connected players.
+
+```powershell
+.\Test-Server.ps1 -Artifact $bundle -PublicKey $key -ManifestSha256 $sha -RestartCycles 50 -Reliability
+```
+
+The suite checks all five missing resource actions. The optional reliability run samples follower CPU for 31 seconds on the first cycle, records responses during restart and exercises supervisor loss in a separate launch. It deliberately ends only its own test supervisor, confirms the same native instance survived and requests authenticated shutdown. Inspect `evidence.jsonl` for `follow-cpu`, `restart-queries` and `orphan-stop`. A sample with new bytes includes log delivery. Repeat on a quiet server to assess idle performance. The target is below 2% of one core.

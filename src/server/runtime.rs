@@ -88,15 +88,57 @@ impl Profile {
     }
     fn read_record(&self, until: Instant) -> Result<Option<Record>> {
         metadata_retry(cfg!(windows), until, || {
-            if !store::safe(&self.record())? {
+            // Preflight and restart observers may race atomic replacement.
+            // Check and read one opened generation, never re-resolve the path.
+            use std::io::Read;
+            let path = self.record();
+            if !store::safe(&path)? {
                 return Ok(None);
             }
-            // A preflight reader can race normal retirement of the old record.
-            let raw = match data(&self.record(), 4096) {
-                Ok(raw) => raw,
-                Err(_) if !store::safe(&self.record())? => return Ok(None),
-                Err(e) => return Err(e),
+            let mut options = File::options();
+            options.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                options.custom_flags(
+                    windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT,
+                );
+            }
+            let file = match options.open(path) {
+                Ok(file) => file,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e.into()),
             };
+            let meta = file.metadata()?;
+            ensure!(
+                meta.is_file() && meta.len() <= 4096,
+                "expected bounded supervisor record"
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if meta.nlink() == 0 {
+                    return Ok(None);
+                }
+                ensure!(meta.nlink() == 1, "linked supervisor record");
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                ensure!(
+                    meta.file_attributes() & 0x400 == 0,
+                    "reparse supervisor record"
+                );
+                single_link(&file)?;
+            }
+            let mut raw = Vec::new();
+            file.take(4097).read_to_end(&mut raw)?;
+            ensure!(raw.len() <= 4096, "oversize supervisor record");
             let r: Record = serde_json::from_slice(&raw)
                 .context("damaged supervisor record. Verify server exit before manual recovery")?;
             schema::check(
@@ -128,7 +170,7 @@ impl Profile {
         op: Operation,
         until: Instant,
     ) -> Result<(String, Value)> {
-        ensure!(r.alive(i)?, "server exited before control");
+        ensure!(r.alive(i)?, Failure::Unavailable);
         let d = self.discover(r, i)?;
         let instance = d["instance"].as_str().unwrap().to_owned();
         let token = d["endpoint"].as_str().unwrap().to_owned();
@@ -176,6 +218,31 @@ impl Profile {
             .context(Failure::Timeout)
             .context("management reply missing. Re-query status before retrying any change")?
     }
+    // Called only after an authenticated shutdown and observed process exit.
+    // Re-enter in launch/editor order. A newer owner takes over reconciliation.
+    fn retire_orphan(
+        &self,
+        stopped: &Record,
+        image: &Installation,
+        budget: Budget<'_>,
+    ) -> Result<()> {
+        budget.check()?;
+        let _owner = coordination::attempt(&self.runtime().join("supervisor.lock"))?
+            .context(Failure::Busy)?;
+        let _control = control_lock(&self.runtime(), budget)?;
+        let Some(current) = self.read_record(budget.end)? else {
+            return Ok(());
+        };
+        ensure!(
+            current.draining
+                && !current.restart
+                && current.exit_identity() == stopped.exit_identity()
+                && current.config == stopped.config,
+            Failure::InstanceReplaced
+        );
+        ensure!(!leased(self)?, Failure::InstanceReplaced);
+        self.clean(&current, image)
+    }
     fn clean(&self, r: &Record, i: &Installation) -> Result<()> {
         ensure!(!r.alive(i)?, "server still running");
         if store::safe(&self.discovery())? {
@@ -184,6 +251,7 @@ impl Profile {
                 "unconfirmed discovery. Verify server exit and move stale record aside"
             );
             self.discover(r, i)?;
+            ensure!(!leased(self)?, Failure::InstanceReplaced);
             fs::remove_file(self.discovery())?;
         }
         metadata_retry(
@@ -196,7 +264,55 @@ impl Profile {
     }
 }
 const POLL: Duration = Duration::from_millis(100);
+/// One log stream. Drop on retirement to release the verified executable.
+/// Each page still negotiates a fresh authenticated connection under control.guard.
+pub struct LogReader<'a> {
+    manager: &'a Manager,
+    profile: &'a Profile,
+    image: Option<install::VerifiedImage>,
+    instance: Option<String>,
+}
+impl LogReader<'_> {
+    pub fn page(
+        &mut self,
+        after: u64,
+        deadline: Instant,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Value> {
+        let page = self.manager.dispatch(
+            self.profile,
+            Operation::Logs(after),
+            true,
+            Budget {
+                end: deadline,
+                cancel,
+            },
+            self.instance.as_deref(),
+            Some(&mut self.image),
+        )?;
+        self.instance = Some(
+            page["instance"]
+                .as_str()
+                .context("missing log instance")?
+                .to_owned(),
+        );
+        Ok(page)
+    }
+}
 impl Manager {
+    pub fn log_reader<'a>(
+        &'a self,
+        profile: &'a Profile,
+        instance: Option<String>,
+    ) -> LogReader<'a> {
+        LogReader {
+            manager: self,
+            profile,
+            instance,
+            image: None,
+        }
+    }
+
     /// A new authenticated connection per operation. Never retries a mutation.
     pub fn request(&self, p: &Profile, op: Operation) -> Result<Value> {
         self.request_until(p, op, Instant::now() + Duration::from_secs(4000), &|| false)
@@ -219,6 +335,7 @@ impl Manager {
                 cancel,
             },
             None,
+            None,
         )
     }
     /// Binds an existing cursor to its instance *before* sending logs.read.
@@ -239,6 +356,7 @@ impl Manager {
                 cancel,
             },
             instance,
+            None,
         )
     }
     fn drain_local(&self, p: &Profile, restart: bool) -> Result<()> {
@@ -255,6 +373,7 @@ impl Manager {
                 cancel: &|| false,
             },
             None,
+            None,
         )?;
         Ok(())
     }
@@ -265,16 +384,24 @@ impl Manager {
         wait_restart: bool,
         budget: Budget<'_>,
         expected: Option<&str>,
+        cache: Option<&mut Option<install::VerifiedImage>>,
     ) -> Result<Value> {
         budget.check()?;
         dir(&p.runtime())?;
         let deadline = budget.end.min(Instant::now() + Duration::from_secs(30));
-        #[cfg(windows)]
-        let prepared = p
-            .read_record(deadline)?
-            .filter(|r| r.ready && !r.draining)
-            .map(|r| self.prepare_image(&r.digest))
-            .transpose()?;
+        let reading = cache.is_some();
+        let preflight = cfg!(windows) || reading;
+        let mut temporary = None;
+        let prepared = cache.unwrap_or(&mut temporary);
+        if preflight
+            && let Some(r) = p.read_record(deadline)?
+            && r.ready
+            && !r.draining
+            && expected.is_none_or(|id| Some(id) == r.instance.as_deref())
+            && prepared.as_ref().is_none_or(|held| held.digest != r.digest)
+        {
+            *prepared = Some(self.prepare_image(&r.digest)?);
+        }
         let _lock = control_lock(
             &p.runtime(),
             Budget {
@@ -285,22 +412,20 @@ impl Manager {
         let status = matches!(op, Operation::Status);
         let record = p.read_record(deadline)?;
         let owned = supervised(p)?;
-        if let Some(previous) = expected {
-            if let Some(r) = &record
-                && let Some(current) = &r.instance
-                && previous != current
-            {
-                return Err(anyhow::Error::new(Failure::InstanceReplaced)
-                    .context("server restarted. Run logs again with a fresh cursor"));
-            }
-            if owned && record.as_ref().is_none_or(|r| !r.ready || r.draining) {
-                bail!(Failure::Busy)
-            }
-        }
-        if owned
+        if let Some(previous) = expected
             && let Some(r) = &record
-            && !r.ready
+            && let Some(current) = &r.instance
+            && previous != current
         {
+            return Err(anyhow::Error::new(Failure::InstanceReplaced)
+                .context("server restarted. Run logs again with a fresh cursor"));
+        }
+        // The native process may retire discovery as soon as it acknowledges
+        // drain. Never open it between that acknowledgement and the next ready record.
+        if owned && record.as_ref().is_some_and(|r| r.draining) {
+            bail!(Failure::Busy)
+        }
+        if owned && record.as_ref().is_none_or(|r| !r.ready) {
             if status {
                 return Ok(json!({"supervisor":"initializing"}));
             }
@@ -308,22 +433,25 @@ impl Manager {
                 anyhow::Error::new(Failure::Busy).context("waiting for authenticated readiness")
             );
         }
-        let image = |id: &str| -> Result<Installation> {
-            #[cfg(windows)]
-            if let Some((i, file)) = &prepared
-                && i.digest == id
+        let image = |id: &str, held: Option<&install::VerifiedImage>| -> Result<Installation> {
+            if let Some(held) = held
+                && held.digest == id
             {
-                return self.recheck_image(id, file);
+                return self.recheck_image(held);
             }
             self.running_image(id)
         };
         let tracked = record.as_ref().map(|r| (r.pid, r.birth));
         let mut r = match record {
-            Some(old) if !owned && leased(p)? && !old.alive(&image(&old.digest)?)? => {
-                self.direct(p)?
+            Some(old)
+                if !owned
+                    && leased(p)?
+                    && !old.alive(&image(&old.digest, prepared.as_ref())?)? =>
+            {
+                self.direct(p, prepared.as_ref())?
             }
             Some(old) => old,
-            None if leased(p)? => self.direct(p)?,
+            None if leased(p)? => self.direct(p, prepared.as_ref())?,
             None if status => {
                 return Ok(
                     json!({"supervisor":if store::safe(&p.discovery())?{"stale"}else{"inactive"}}),
@@ -334,7 +462,12 @@ impl Manager {
                     .context("no live instance. Run forma server start"));
             }
         };
-        let i = image(&r.digest)?;
+        // Direct starts have no supervisor preflight. Pin their image only
+        // after full installation and profile verification on first attach.
+        if reading && prepared.as_ref().is_none_or(|held| held.digest != r.digest) {
+            *prepared = Some(self.prepare_image(&r.digest)?);
+        }
+        let i = image(&r.digest, prepared.as_ref())?;
         if !r.alive(&i)? {
             if !status {
                 return Err(anyhow::Error::new(Failure::Unavailable)
@@ -360,16 +493,7 @@ impl Manager {
                 .context("native lease missing. Refusing control"));
         }
         let stop = matches!(op, Operation::Shutdown | Operation::Restart);
-        if r.draining
-            && !matches!(
-                op,
-                Operation::Status
-                    | Operation::Logs(_)
-                    | Operation::Readiness
-                    | Operation::Stats
-                    | Operation::Health
-            )
-        {
+        if r.draining {
             return Err(anyhow::Error::new(Failure::Busy).context("draining. Wait for exit"));
         }
         if expected.is_some() && expected != r.instance.as_deref() {
@@ -387,6 +511,12 @@ impl Manager {
         ) || stop;
         let (instance, mut reply) = match p.query(&r, &i, op, deadline) {
             Ok(pair) => pair,
+            Err(e)
+                if e.downcast_ref::<Rejection>()
+                    .is_some_and(|r| r.code == "not_found") =>
+            {
+                return Err(e);
+            }
             Err(e) if mutation => {
                 let until = budget.end.min(Instant::now() + Duration::from_secs(10));
                 let state = p.query(&r, &i, Operation::Status, until).ok().map(|v| v.1);
@@ -410,8 +540,7 @@ impl Manager {
                     .context(Failure::Shutdown)?;
             }
             drop(_lock);
-            #[cfg(windows)]
-            drop(prepared);
+            drop(temporary);
             let deadline = Instant::now() + Duration::from_secs(r.grace.max(10));
             while r.alive(&i)?
                 || (leased(p)?
@@ -422,6 +551,9 @@ impl Manager {
                     return Err(anyhow::Error::new(Failure::Timeout).context("grace expired after drain acknowledgement. Inspect the server. No forced termination attempted"));
                 }
                 budget.pause(POLL)?;
+            }
+            if !owned && tracked == Some((r.pid, r.birth)) {
+                p.retire_orphan(&r, &i, budget)?;
             }
             reply["supervisor"] = json!("process_exited");
             if owned && wait_restart {
@@ -842,7 +974,13 @@ fn leased(p: &Profile) -> Result<bool> {
         Err(e) if e.raw_os_error() == Some(32) => Ok(true),
         Err(e) => Err(e.into()),
         Ok(file) => {
-            regular(&path)?;
+            if let Err(e) = regular(&path) {
+                // Native DELETE_ON_CLOSE can retire the path after open.
+                if !store::safe(&path)? {
+                    return Ok(false);
+                }
+                return Err(e);
+            }
             match file.try_lock() {
                 Ok(()) => Ok(false),
                 Err(std::fs::TryLockError::WouldBlock) => Ok(true),
@@ -868,13 +1006,19 @@ fn supervised(p: &Profile) -> Result<bool> {
 impl Manager {
     // A direct launch has no supervisor record. Only attach to a live native
     // lease whose kernel image, pipe, discovery and approved installation agree.
-    fn direct(&self, p: &Profile) -> Result<Record> {
+    fn direct(&self, p: &Profile, held: Option<&install::VerifiedImage>) -> Result<Record> {
         ensure!(
             leased(p)?,
             "no live native lease. Check status or run forma server start"
         );
         let d = p.discovery_data()?;
-        let i = self.install(None, false)?;
+        let i = if let Some(held) = held
+            && data(&self.root.join("active"), 64)? == held.digest.as_bytes()
+        {
+            self.recheck_image(held)?
+        } else {
+            self.install(None, false)?
+        };
         let pid = u32::try_from(d["pid"].as_u64().unwrap())?;
         let v = p.validate()?;
         let r = Record {
@@ -939,6 +1083,84 @@ impl Profile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn transition_and_orphan_reconciliation_are_identity_bound() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let m = Manager::at(tmp.path().join("store"))?;
+        let p = m.create(tmp.path(), "local", 7777)?;
+        let owner = guard(&p.runtime().join("supervisor.lock"))?;
+        assert_eq!(
+            m.request(&p, Operation::Status)?["supervisor"],
+            "initializing"
+        );
+        let budget = Budget {
+            end: Instant::now() + Duration::from_secs(5),
+            cancel: &|| false,
+        };
+        fs::write(p.record(), b"{}")?;
+        assert!(
+            m.request(&p, Operation::Health)
+                .unwrap_err()
+                .to_string()
+                .contains("supervisor record")
+        );
+        fs::remove_file(p.record())?;
+        let old = Record {
+            pid: 1,
+            birth: 2,
+            digest: "a".repeat(64),
+            instance: Some("a".repeat(32)),
+            config: "b".repeat(64),
+            grace: 30,
+            ready: true,
+            draining: true,
+            restart: false,
+        };
+        old.write(&p, budget.end)?;
+        let i = Installation {
+            digest: old.digest.clone(),
+            build: "test".into(),
+            executable: tmp.path().join("unused"),
+        };
+        let refusal = || m.request(&p, Operation::Health).unwrap_err();
+        assert_eq!(refusal().downcast_ref::<Failure>(), Some(&Failure::Busy));
+        assert_eq!(
+            p.retire_orphan(&old, &i, budget)
+                .unwrap_err()
+                .downcast_ref::<Failure>(),
+            Some(&Failure::Busy)
+        );
+        drop(owner);
+        let original = fs::read(p.record())?;
+        for key in [
+            "instance", "birth", "digest", "config", "restart", "draining",
+        ] {
+            let mut replacement = serde_json::to_value(&old)?;
+            replacement[key] = match key {
+                "birth" => json!(3),
+                "restart" => json!(true),
+                "draining" => json!(false),
+                _ => json!("c".repeat(32)),
+            };
+            publish(&p.record(), &replacement, budget.end)?;
+            let err = p.retire_orphan(&old, &i, budget).unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<Failure>(),
+                Some(&Failure::InstanceReplaced)
+            );
+            assert_eq!(object(&fs::read(p.record())?)?, replacement);
+        }
+        fs::write(p.record(), &original)?;
+        let lease = guard(&p.runtime().join("lease"))?;
+        assert!(p.retire_orphan(&old, &i, budget).is_err());
+        assert_eq!(fs::read(p.record())?, original);
+        drop(lease);
+        fs::remove_file(p.record())?;
+        p.retire_orphan(&old, &i, budget)?;
+        Ok(())
+    }
+
     #[test]
     fn windows_retry_is_bounded_and_classified() -> Result<()> {
         for code in [5, 32, 33] {

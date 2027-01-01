@@ -301,6 +301,42 @@ fn inspect(root: &Path, d: &Value, id: &str) -> Result<Installation> {
         executable,
     })
 }
+// A reader pins one open file, never just a path or a PID.
+pub(super) struct VerifiedImage {
+    pub digest: String,
+    file: File,
+    #[cfg(unix)]
+    stamp: ImageStamp,
+}
+
+#[cfg(unix)]
+#[derive(PartialEq)]
+struct ImageStamp {
+    device: u64,
+    inode: u64,
+    length: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+#[cfg(unix)]
+impl ImageStamp {
+    fn read(file: &File) -> Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let m = file.metadata()?;
+        ensure!(
+            m.is_file() && m.nlink() == 1,
+            "unlinked or multiply linked executable"
+        );
+        Ok(Self {
+            device: m.dev(),
+            inode: m.ino(),
+            length: m.len(),
+            modified: (m.mtime(), m.mtime_nsec()),
+            changed: (m.ctime(), m.ctime_nsec()),
+        })
+    }
+}
+
 impl Manager {
     fn location(&self, id: &str) -> Result<PathBuf> {
         schema::check(
@@ -365,50 +401,82 @@ impl Manager {
         Ok(i)
     }
 
-    // Keep the verified Windows file open without write/delete sharing until
-    // the transaction ends. Reauthenticate the signed path and compare kernel
-    // file IDs under the guard before using the out-of-lock hash.
-    #[cfg(windows)]
-    pub(super) fn prepare_image(&self, id: &str) -> Result<(Installation, File)> {
-        use std::os::windows::fs::OpenOptionsExt;
+    // Hash before queuing for control. Deny writes/deletes on Windows.
+    // Unix must also detect in-place edits on the still-open inode.
+    pub(super) fn prepare_image(&self, id: &str) -> Result<VerifiedImage> {
         let (i, expected) = self.signed_image(id)?;
         regular(&i.executable)?;
-        let mut file = File::options()
-            .read(true)
-            .share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ)
-            .open(&i.executable)?;
+        let mut options = File::options();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ);
+        }
+        let mut file = options.open(&i.executable)?;
+        #[cfg(unix)]
+        let stamp = ImageStamp::read(&file)?;
         ensure!(
             hash_stream(&mut file)? == expected,
             "server executable changed. Refusing control"
         );
-        Ok((i, file))
+        #[cfg(unix)]
+        ensure!(
+            stamp == ImageStamp::read(&file)?,
+            "executable changed during verification"
+        );
+        Ok(VerifiedImage {
+            digest: id.into(),
+            file,
+            #[cfg(unix)]
+            stamp,
+        })
     }
-    #[cfg(windows)]
-    pub(super) fn recheck_image(&self, id: &str, held: &File) -> Result<Installation> {
-        use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Storage::FileSystem::*;
-        fn identity(f: &File) -> Result<(u32, u32, u32)> {
-            unsafe {
-                let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
+    pub(super) fn recheck_image(&self, held: &VerifiedImage) -> Result<Installation> {
+        let (i, expected) = self.signed_image(&held.digest)?;
+        regular(&i.executable)?;
+        let current = File::open(&i.executable)?;
+        #[cfg(unix)]
+        {
+            ensure!(
+                ImageStamp::read(&held.file)? == held.stamp
+                    && ImageStamp::read(&current)? == held.stamp,
+                "verified executable changed before control"
+            );
+            // Do not rely on whole-second timestamps on coarse filesystems.
+            if held.stamp.changed.1 == 0 {
                 ensure!(
-                    GetFileInformationByHandle(f.as_raw_handle(), &mut info) != 0
-                        && info.nNumberOfLinks == 1
-                        && (info.nFileIndexHigh != 0 || info.nFileIndexLow != 0),
-                    "cannot establish executable identity"
+                    hash_file(&i.executable)? == expected,
+                    "server executable changed"
                 );
-                Ok((
-                    info.dwVolumeSerialNumber,
-                    info.nFileIndexHigh,
-                    info.nFileIndexLow,
-                ))
             }
         }
-        let (i, _) = self.signed_image(id)?;
-        regular(&i.executable)?;
-        ensure!(
-            identity(held)? == identity(&File::open(&i.executable)?)?,
-            "verified executable replaced before control"
-        );
+        #[cfg(windows)]
+        {
+            let _ = expected;
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Storage::FileSystem::*;
+            fn identity(f: &File) -> Result<(u32, u32, u32)> {
+                unsafe {
+                    let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
+                    ensure!(
+                        GetFileInformationByHandle(f.as_raw_handle(), &mut info) != 0
+                            && info.nNumberOfLinks == 1
+                            && (info.nFileIndexHigh != 0 || info.nFileIndexLow != 0),
+                        "cannot establish executable identity"
+                    );
+                    Ok((
+                        info.dwVolumeSerialNumber,
+                        info.nFileIndexHigh,
+                        info.nFileIndexLow,
+                    ))
+                }
+            }
+            ensure!(
+                identity(&held.file)? == identity(&current)?,
+                "verified executable replaced before control"
+            );
+        }
         Ok(i)
     }
     pub fn active(&self) -> Result<Option<Installation>> {

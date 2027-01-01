@@ -18,6 +18,48 @@ Write-Host "PowerShell $($PSVersionTable.PSVersion) native module path=$hasModul
 
 . (Join-Path $PSScriptRoot '../scripts/Test-Server.ps1') -Cli $Cli -Workspace $Workspace -SdkRoot $SdkRoot -ProfileOnly
 
+# Rebuild the disposable SDK profile through the actual local package commands.
+$experience = Join-Path $target 'experience'
+$lockPath = Join-Path $experience 'forma.lock'
+$experienceFile = Join-Path $experience 'experience.toml'
+$originalConfig = [IO.File]::ReadAllText($cfg)
+$originalPin = (Get-ServerSha256 $lockPath).ToLowerInvariant()
+$env:FORMA_DATA_DIR = Join-Path $folder 'store'
+Push-Location -LiteralPath $experience
+try {
+    Rename-Item -LiteralPath 'packages/echo' -NewName 'echo source'
+    $paths = @('./packages/echo source','packages/echo source')
+    if ($env:OS -eq 'Windows_NT') { $paths += '.\packages\echo source' }
+    $canonical = $null
+    foreach ($path in $paths) {
+        & $Cli add $path
+        if ($LASTEXITCODE -ne 0) { throw "Cannot add $path" }
+        $pin = (Get-ServerSha256 $lockPath).ToLowerInvariant()
+        if ($canonical -and $pin -ne $canonical) { throw 'Equivalent paths changed lock bytes' }
+        $canonical = $pin
+        foreach ($file in $experienceFile,$lockPath) {
+            if (![IO.File]::ReadAllText($file).Contains('"packages/echo source"')) { throw 'Noncanonical source' }
+        }
+        & $Cli install --frozen
+        if ($LASTEXITCODE -ne 0) { throw 'Frozen install failed' }
+        [IO.File]::WriteAllText($cfg,$originalConfig.Replace($originalPin,$pin),$utf8)
+        $null = Invoke-FormaServer @('validate','--profile','two-player')
+    }
+    foreach ($file in $experienceFile,$lockPath) {
+        [IO.File]::WriteAllText($file,[IO.File]::ReadAllText($file).Replace('"packages/','"./packages/'),$utf8)
+    }
+    $legacy = (Get-ServerSha256 $lockPath).ToLowerInvariant()
+    [IO.File]::WriteAllText($cfg,$originalConfig.Replace($originalPin,$legacy),$utf8)
+    & $Cli install --frozen
+    if ($LASTEXITCODE -ne 0) { throw 'Legacy frozen install failed' }
+    $null = Invoke-FormaServer @('validate','--profile','two-player')
+    if ((Get-ServerSha256 $lockPath).ToLowerInvariant() -ne $legacy) { throw 'Legacy lock rewritten' }
+    Write-Host 'Server package path checks passed'
+} finally {
+    Pop-Location
+    $env:FORMA_DATA_DIR = $old
+}
+
 $sample = Join-Path $Workspace ("hash " + [char]235 + " [literal] " + [guid]::NewGuid().ToString('N'))
 try {
     [IO.File]::WriteAllBytes($sample, [byte[]]@())

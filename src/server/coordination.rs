@@ -59,7 +59,7 @@ impl Budget<'_> {
     }
 }
 
-fn attempt(path: &Path) -> Result<Option<File>> {
+pub(super) fn attempt(path: &Path) -> Result<Option<File>> {
     match guard(path) {
         Ok(f) => Ok(Some(f)),
         Err(e)

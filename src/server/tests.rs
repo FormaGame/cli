@@ -198,6 +198,43 @@ fn reject_malformed_or_unnegotiated_replies() {
         assert!(call(n.to_le_bytes().to_vec()).is_err());
     }
     let error = json!({"kind":"error","method":"readiness","id":2,"v":1,"instance":id,"code":"unauthorized"});
+    let manage = |methods: Value, target: &str, reply: Value| {
+        let mut capabilities = hello.clone();
+        capabilities["body"]["methods"] = methods;
+        control::exchange(
+            Box::new(Wire(Cursor::new(frames(capabilities, reply)))),
+            id.clone(),
+            Operation::Manage(Action::Restart, target.into()),
+            Instant::now() + Duration::from_secs(1),
+        )
+        .unwrap_err()
+    };
+    let methods = json!(["resources.list", "resources.manage"]);
+    let empty = json!({"kind":"result","method":"resources.list","id":2,"v":1,"instance":id,"body":{"resources":[]}});
+    let missing = manage(methods.clone(), "demo.nobody", empty.clone());
+    let rejection = missing.downcast_ref::<Rejection>().unwrap();
+    assert_eq!(
+        (&*rejection.method, &*rejection.code),
+        ("resources.manage", "not_found")
+    );
+    let mut malformed = empty.clone();
+    malformed["body"]["resources"] = json!([{}]);
+    for err in [
+        manage(methods.clone(), "demo.nobody", malformed),
+        manage(methods.clone(), "bad id", empty.clone()),
+        manage(json!(["resources.list"]), "demo.nobody", empty),
+    ] {
+        assert!(!err.is::<Rejection>());
+    }
+    let mut refusal = error.clone();
+    refusal["method"] = json!("resources.list");
+    assert_eq!(
+        manage(methods, "demo.nobody", refusal)
+            .downcast_ref::<Rejection>()
+            .unwrap()
+            .code,
+        "unauthorized"
+    );
     let denied = call(frames(hello, error)).unwrap_err();
     assert_eq!(
         denied.downcast_ref::<Rejection>().unwrap().code,

@@ -45,6 +45,7 @@ pub struct Rejection {
 impl std::fmt::Display for Rejection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let hint = match self.code.as_str() {
+            "not_found" => "check the target identifier and current server state",
             "conflict" => "generation changed. Review the current resource list before retrying",
             "restart_required" => {
                 "live reload is unavailable for this change. Drain and restart the server"
@@ -219,11 +220,28 @@ pub fn exchange(
         Operation::Resources => Ok(json!({"resources":s.list()?})),
         Operation::Refresh => s.call("resources.manage", json!({"action":"refresh"})),
         Operation::Manage(action, id) => {
+            ensure!(
+                s.methods.iter().any(|m| m == "resources.manage"),
+                "unsupported or unauthorized method resources.manage"
+            );
+            // Protocol resource identifiers are not local package filenames.
+            let resource = schema::CONTROL["oneOf"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find_map(|rule| {
+                    rule.pointer("/properties/body/properties/resources/items/properties/resource")
+                })
+                .context("missing control resource schema")?;
+            schema::check(resource, &json!(id), "resource identifier")?;
             let list = s.list()?;
             let row = list
                 .iter()
                 .find(|r| r["resource"] == id)
-                .context("unknown resource. Run forma server resources list")?;
+                .ok_or_else(|| Rejection {
+                    method: "resources.manage".into(),
+                    code: "not_found".into(),
+                })?;
             s.call(
                 "resources.manage",
                 json!({"action":action.name(),"resource":id,"generation":row["generation"]}),

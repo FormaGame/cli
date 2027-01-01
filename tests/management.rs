@@ -403,3 +403,38 @@ fn explicit_build_selects_only_the_matching_local_artifact() {
     assert!(a.read("forma.lock").contains("1.0.0+b"));
     assert!(a.fail(&["add", "team.lib@^1"]).contains("ambiguous"));
 }
+
+#[test]
+fn package_origin_is_portable_and_frozen_legacy_bytes_survive() {
+    let a = App::new();
+    a.pkg("demo.echo", "1.0.0", "");
+    fs::rename(
+        a.root().join("packages/demo.echo-1.0.0"),
+        a.root().join("packages/echo ë"),
+    )
+    .unwrap();
+    a.ok(&["add", "././packages/echo ë"]);
+    let snapshot = || [a.read("experience.toml"), a.read("forma.lock")];
+    let canonical = snapshot();
+    for v in &canonical {
+        assert!(v.contains("\"packages/echo ë\""));
+    }
+    a.ok(&["add", "packages/echo ë"]);
+    #[cfg(windows)]
+    a.ok(&["add", r".\packages\echo ë"]);
+    assert_eq!(snapshot(), canonical);
+    a.fail(&["add", "./packages/../packages/echo ë"]);
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("echo ë", a.root().join("packages/linked")).unwrap();
+        a.fail(&["add", "./packages/linked"]);
+        fs::remove_file(a.root().join("packages/linked")).unwrap();
+    }
+    assert_eq!(snapshot(), canonical);
+    for (file, text) in ["experience.toml", "forma.lock"].into_iter().zip(canonical) {
+        a.write(file, text.replace("packages/", "./packages/"));
+    }
+    let legacy = snapshot();
+    a.ok(&["install", "--frozen"]);
+    assert_eq!(snapshot(), legacy);
+}

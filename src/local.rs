@@ -111,8 +111,47 @@ fn local_path(origin: &str) -> Result<&Path> {
     );
     Ok(Path::new(origin))
 }
+// Lexical only. Never resolve a parent, drive, link or UNC path into the
+// portable server root. Backslashes are ordinary filename bytes on Unix.
+pub(crate) fn package_origin(raw: &str) -> Result<String> {
+    let portable = raw.replace(std::path::MAIN_SEPARATOR, "/");
+    let mut relative = portable.as_str();
+    while let Some(rest) = relative.strip_prefix("./") {
+        relative = rest.trim_start_matches('/');
+    }
+    if !relative.starts_with("packages/") {
+        return Ok(raw.to_owned());
+    }
+    let mut parts = Vec::new();
+    for part in relative.split('/') {
+        match part {
+            "." | "" => continue,
+            ".." => anyhow::bail!("parent traversal in packages/ source"),
+            _ => parts.push(part),
+        }
+    }
+    ensure!(parts.len() > 1, "expected source below packages/");
+    Ok(parts.join("/"))
+}
+
+fn check_package_source(origin: &str) -> Result<()> {
+    let normalized = package_origin(origin)?;
+    if normalized.starts_with("packages/") {
+        let mut path = std::path::PathBuf::new();
+        for part in normalized.split('/') {
+            ensure!(!part.contains(':'), "expected relative package location");
+            path.push(part);
+            ensure!(
+                crate::developer::sdk::store::safe(&path)?,
+                "missing local source {origin}"
+            );
+        }
+    }
+    Ok(())
+}
 fn load(origin: &str) -> Result<Project> {
     let path = local_path(origin)?;
+    check_package_source(origin)?;
     let meta = path
         .symlink_metadata()
         .with_context(|| format!("missing local source {origin}"))?;
@@ -236,6 +275,8 @@ fn edit_manifest(doc: &mut DocumentMut, edit: Edit, offline: bool) -> Result<Opt
                 || (crate::package_id(spec.split('@').next().unwrap()).is_err()
                     && Path::new(&spec).exists())
             {
+                local_path(&spec)?;
+                let spec = package_origin(&spec)?;
                 let c = candidate(&spec, "path")?;
                 let id = c.pin.id;
                 doc["sources"][&id] = value(&spec);

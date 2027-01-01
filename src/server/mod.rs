@@ -8,6 +8,7 @@ mod install;
 mod platform;
 mod profile;
 mod runtime;
+pub use runtime::LogReader;
 mod schema;
 use crate::developer::sdk::{
     self,
@@ -57,19 +58,21 @@ fn regular(path: &Path) -> Result<()> {
     }
     ensure!(path.is_file(), "expected regular file");
     #[cfg(windows)]
-    {
-        use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Storage::FileSystem::*;
-        let file = File::open(path)?;
-        // By-handle metadata is needed because std does not expose Windows link counts.
-        unsafe {
-            let mut info = std::mem::zeroed();
-            ensure!(
-                GetFileInformationByHandle(file.as_raw_handle(), &mut info) != 0
-                    && info.nNumberOfLinks == 1,
-                "require an unlinked regular file"
-            );
-        }
+    single_link(&File::open(path)?)?;
+    Ok(())
+}
+#[cfg(windows)]
+fn single_link(file: &File) -> Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::*;
+    // By-handle metadata is needed because std does not expose Windows link counts.
+    unsafe {
+        let mut info = std::mem::zeroed();
+        ensure!(
+            GetFileInformationByHandle(file.as_raw_handle(), &mut info) != 0
+                && info.nNumberOfLinks == 1,
+            "require an unlinked regular file"
+        );
     }
     Ok(())
 }

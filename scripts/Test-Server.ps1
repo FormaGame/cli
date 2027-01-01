@@ -4,6 +4,7 @@ param(
     [string]$Cli,
     [string]$SdkRoot,
     [Parameter(ParameterSetName='Native')][ValidateRange(1,100)][int]$RestartCycles = 1,
+    [Parameter(ParameterSetName='Native')][switch]$Reliability,
     [string]$Workspace = [Environment]::GetFolderPath('LocalApplicationData'),
     [Parameter(Mandatory,ParameterSetName='Profile')][switch]$ProfileOnly,
     [Parameter(Mandatory,ParameterSetName='Native')][string]$Artifact,
@@ -54,6 +55,36 @@ function Invoke-FormaServer([string[]]$Arguments) {
     else { Save-Evidence $step $result }
     return $result
 }
+function Test-RestartQueries([string]$Directory, [int]$Cycle) {
+    $output = Join-Path $folder "restart-$Cycle.json"
+    $errors = Join-Path $folder "restart-$Cycle.stderr"
+    $counts = @{}
+    $job = Start-Process -FilePath $Cli -ArgumentList 'server --json restart' -WorkingDirectory $Directory -RedirectStandardOutput $output -RedirectStandardError $errors -PassThru
+    try {
+        $null = $job.Handle
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        do {
+            foreach ($command in 'status','stats','health','resources list','logs') {
+                $parts = $command.Split(' ')
+                $raw = & $Cli server --json @parts
+                $exit = $LASTEXITCODE
+                $reply = $raw | ConvertFrom-Json
+                if ($exit -eq 0 -and $reply.ok) { $code = 'ok' }
+                elseif ($exit -eq 1 -and !$reply.ok -and $reply.code -in 'busy','unavailable') { $code = $reply.code }
+                else { throw "Unexpected $command result during restart $Cycle ($exit, $($reply.code))" }
+                $label = "$command/$code"
+                $counts[$label] = 1 + [int]$counts[$label]
+            }
+            if ($timer.Elapsed.TotalSeconds -gt 240) { throw "Restart $Cycle timed out" }
+        } until ($job.WaitForExit(50))
+        if ($job.ExitCode -ne 0) { throw "Restart $Cycle failed. Inspect $output and $errors" }
+        Save-Evidence 'restart-queries' @{ cycle=$Cycle; responses=$counts }
+        return (Get-Content -LiteralPath $output -Raw | ConvertFrom-Json)
+    } finally {
+        # Do not replay a drain or kill a management command after admission.
+        $job.Dispose()
+    }
+}
 function Test-FollowRestart([string]$Directory, [int]$Cycle, [string]$Before) {
     $pages = Join-Path $folder "follow-$Cycle.jsonl"
     $errors = Join-Path $folder "follow-$Cycle.stderr"
@@ -65,6 +96,19 @@ function Test-FollowRestart([string]$Directory, [int]$Cycle, [string]$Before) {
             if ($watch.HasExited -or $timer.Elapsed.TotalSeconds -ge 40) { throw "No matching log page in $pages" }
             Start-Sleep -Milliseconds 100
         } until (Select-String -LiteralPath $pages -SimpleMatch $Before -Quiet)
+        if ($Reliability -and $Cycle -eq 1) {
+            $watch.Refresh()
+            $cpu = $watch.TotalProcessorTime
+            $length = (Get-Item -LiteralPath $pages).Length
+            $timer.Restart()
+            Start-Sleep -Seconds 31
+            if ($watch.HasExited) { throw 'Follower exited during idle sample' }
+            $watch.Refresh()
+            $percent = 100 * ($watch.TotalProcessorTime - $cpu).TotalSeconds / $timer.Elapsed.TotalSeconds
+            $extra = (Get-Item -LiteralPath $pages).Length - $length
+            Save-Evidence 'follow-cpu' @{ oneCorePercent=$percent; seconds=$timer.Elapsed.TotalSeconds; newBytes=$extra }
+            Write-Host "Follower used $percent percent of one core with $extra new bytes"
+        }
         $status = Invoke-FormaServer @('status')
         if ($status.state -ne 'ready') { throw 'Unexpected server state during follow' }
         $previous = @(Select-String -LiteralPath $pages -SimpleMatch 'manage.restart').Count
@@ -74,7 +118,8 @@ function Test-FollowRestart([string]$Directory, [int]$Cycle, [string]$Before) {
             if ($watch.HasExited -or $timer.Elapsed.TotalSeconds -ge 40) { throw "Missing post-command restart log. Inspect $pages" }
             Start-Sleep -Milliseconds 200
         } until (@(Select-String -LiteralPath $pages -SimpleMatch 'manage.restart').Count -gt $previous)
-        $restart = Invoke-FormaServer @('restart')
+        if ($Reliability) { $restart = Test-RestartQueries $Directory $Cycle }
+        else { $restart = Invoke-FormaServer @('restart') }
         if (!$watch.WaitForExit(40000) -or $watch.ExitCode -ne 1) { throw 'Expected explicit log cursor retirement' }
         $last = Get-Content -LiteralPath $pages -Tail 1 | ConvertFrom-Json
         if ($last.code -ne 'instance_replaced') { throw "Unexpected log follow result in $pages" }
@@ -93,6 +138,7 @@ function Test-Instance([string]$Name, [bool]$Resources) {
     $out = Join-Path $folder "$Name-events.jsonl"
     $err = Join-Path $folder "$Name-stderr.log"
     $process = $null
+    $orphan = $false
     Push-Location -LiteralPath $dir
     try {
         $config = Invoke-FormaServer @('validate','--require-install')
@@ -128,6 +174,11 @@ function Test-Instance([string]$Name, [bool]$Resources) {
             if ($catalog.resources.resource -notcontains 'demo.echo') { throw 'Missing locked echo resource' }
             $null = Invoke-FormaServer @('resources','refresh')
             foreach ($action in 'ensure','restart','stop','start','reload') {
+                $negative = & $Cli server --json resources $action demo.nobody
+                if ($LASTEXITCODE -ne 1 -or ($negative | ConvertFrom-Json).code -ne 'not_found') {
+                    throw "Wrong missing resource classification for $action"
+                }
+                Save-Evidence "missing/$action" @{ code='not_found' }
                 $change = Invoke-FormaServer @('resources',$action,'demo.echo')
                 $catalog = Invoke-FormaServer @('resources','list')
                 $entry = $catalog.resources | Where-Object { $_.resource -eq 'demo.echo' }
@@ -148,9 +199,37 @@ function Test-Instance([string]$Name, [bool]$Resources) {
         if (!$process.WaitForExit(40000) -or $process.ExitCode -ne 0) { throw 'Supervisor did not exit cleanly' }
         $last = Invoke-FormaServer @('status')
         if ($last.supervisor -ne 'inactive') { throw 'Supervisor record remained after stop' }
+        if ($Resources -and $Reliability) {
+            # A separate launch preserves normal shutdown coverage. Only kill
+            # this test's own supervisor using its retained process handle.
+            $process.Dispose()
+            $process = $null
+            $out = Join-Path $folder 'orphan-events.jsonl'
+            $err = Join-Path $folder 'orphan-stderr.log'
+            $process = Start-Process -FilePath $Cli -ArgumentList 'server start --json --timeout 180' -WorkingDirectory $dir -RedirectStandardOutput $out -RedirectStandardError $err -PassThru
+            $null = $process.Handle
+            $deadline = [DateTime]::UtcNow.AddSeconds(300)
+            do {
+                if ($process.HasExited -or [DateTime]::UtcNow -gt $deadline) { throw 'Orphan setup failed' }
+                Start-Sleep -Milliseconds 250
+            } until (Select-String -LiteralPath $out -SimpleMatch '"ready":true' -Quiet)
+            $before = Invoke-FormaServer @('logs')
+            $orphan = $true
+            $process.Kill()
+            if (!$process.WaitForExit(10000)) { throw 'Supervisor did not exit' }
+            $survivor = Invoke-FormaServer @('logs')
+            if (!$before.instance -or $survivor.instance -ne $before.instance) { throw 'Surviving instance changed' }
+            $null = Invoke-FormaServer @('stop')
+            $orphan = $false
+            $last = Invoke-FormaServer @('status')
+            if ($last.supervisor -ne 'inactive' -or (Test-Path -LiteralPath 'runtime/lease') -or (Test-Path -LiteralPath 'runtime/.supervisor.json')) {
+                throw 'Offline editing still blocked after orphan stop'
+            }
+            Save-Evidence 'orphan-stop' @{ supervisor=$last.supervisor; lease=$false }
+        }
     } finally {
         try {
-            if ($process -and !$process.HasExited) {
+            if ($process -and ($orphan -or !$process.HasExited)) {
                 & $Cli server stop --profile $Name
                 if (!$process.WaitForExit(40000)) { Write-Warning "Inspect $folder. No forced termination attempted." }
             }

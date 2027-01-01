@@ -380,14 +380,17 @@ fn graph(base: &Path, bytes: &[u8], roots: &[Value]) -> Result<Graph> {
     let mut graph = BTreeMap::new();
     let mut caps = Caps::new();
     for p in &lock.package {
+        // Validate the exact signed/pinned bytes first. Legacy ./ spellings
+        // are resolved in memory only, with the same component checks.
+        let origin = crate::local::package_origin(&p.origin)?;
         ensure!(
             p.source == "path"
                 && exp.sources.get(&p.id) == Some(&p.origin)
-                && p.origin.starts_with("packages/"),
+                && origin.starts_with("packages/"),
             "{} requires an explicit locked packages/ source",
             p.id
         );
-        crate::manifest::safe_path(&p.origin)?;
+        crate::manifest::safe_path(&origin)?;
         let load = |rel: &str, installed: bool| -> Result<Project> {
             let mut path = base.to_owned();
             for part in rel.split('/') {
@@ -415,11 +418,11 @@ fn graph(base: &Path, bytes: &[u8], roots: &[Value]) -> Result<Graph> {
         };
         let project = if live {
             if retained {
-                load(&p.origin, false)?;
+                load(&origin, false)?;
             }
             load(&format!("resources/{}", p.id), true)?
         } else {
-            load(&p.origin, false)?
+            load(&origin, false)?
         };
         let m = project.manifest();
         ensure!(

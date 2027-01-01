@@ -88,6 +88,10 @@ mod component {
                 ensure!(req["instance"] == instance && req["id"] == id);
                 let method = req["method"].as_str().unwrap();
                 ensure!((id == 1) == (method == "hello"));
+                if method == "logs.read" && profile.join("interrupt-once").exists() {
+                    fs::remove_file(profile.join("interrupt-once"))?;
+                    break;
+                }
                 let error = match method {
                     "resources.manage" if profile.join("conflict").exists() => Some("conflict"),
                     "resources.manage"
@@ -167,6 +171,7 @@ mod component {
                 s.write_all(&reply)?;
                 if matches!(method, "shutdown" | "restart") {
                     fs::remove_file(path)?;
+                    fs::remove_file("runtime/lease")?;
                     return Ok(());
                 }
             }
@@ -205,7 +210,11 @@ mod component {
         let mut zip = zip::ZipWriter::new(fs::File::create(bundle.join("server.zip"))?);
         let opts = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Stored);
-        let exe = fs::read(env::current_exe()?)?;
+        let idle = env::var_os("FORMA_SERVER_IDLE").is_some();
+        let mut exe = fs::read(env::current_exe()?)?;
+        if idle {
+            exe.resize(128 * 1024 * 1024, 0);
+        }
         zip.start_file("bin/peer", opts)?;
         zip.write_all(&exe)?;
         zip.start_file("bin/data", opts)?;
@@ -333,7 +342,20 @@ mod component {
         drop(address);
         for marker in ["fail", "stall"] {
             fs::write(p.join(marker), "")?;
-            profile(&["start", "--timeout", "1"], false)?;
+            // The deadline includes full installation verification. Give the
+            // stalled peer time to publish its identity even on debug CI.
+            let timeout = if marker == "stall" { "4" } else { "1" };
+            let error = profile(&["start", "--timeout", timeout], false)?;
+            if marker == "stall" {
+                ensure!(
+                    error["code"] == "timeout"
+                        && error["error"]
+                            .as_str()
+                            .unwrap()
+                            .contains("authenticate readiness"),
+                    "{error}"
+                );
+            }
             fs::remove_file(p.join(marker))?;
         }
         ensure!(profile(&["status"], true)?["supervisor"] == "stale");
@@ -358,6 +380,42 @@ mod component {
         profile(&["stop"], false)?;
         fs::write(&discovery, bytes)?;
         profile(&["logs"], true)?;
+        if !idle {
+            // Exercise cached verification through a real reader process. Keep
+            // the peer independent of the CLI library and its debug image size.
+            let mut watcher = cli(&p, root, &["logs", "--follow"])
+                .stdout(Stdio::piped())
+                .spawn()?;
+            let mut pages = BufReader::new(watcher.stdout.take().unwrap()).lines();
+            ensure!(
+                pages
+                    .next()
+                    .context("missing initial page")??
+                    .contains("loading_world")
+            );
+            {
+                let control = fs::File::open(p.join("runtime/control.guard"))?;
+                control.lock()?;
+                fs::rename(&binary, binary.with_extension("pinned"))?;
+                fs::copy(binary.with_extension("pinned"), &binary)?;
+            }
+            for _ in 0..200 {
+                if watcher.try_wait()?.is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            fs::rename(binary.with_extension("pinned"), &binary)?;
+            if watcher.try_wait()?.is_none() {
+                watcher.kill()?;
+                watcher.wait()?;
+                anyhow::bail!("reader accepted a replaced executable");
+            }
+            ensure!(watcher.wait()?.code() == Some(1));
+            let error = pages.last().context("missing verification failure")??;
+            ensure!(error.contains("verified executable changed"), "{error}");
+            fs::write(p.join("interrupt-once"), "")?;
+        }
         let mut follow = cli(&p, root, &["logs", "--follow"])
             .stdout(Stdio::piped())
             .spawn()?;
@@ -366,6 +424,30 @@ mod component {
             .next()
             .context("no log page")??;
         ensure!(line.contains("loading_world"));
+        ensure!(!p.join("interrupt-once").exists());
+        if idle {
+            // This isolated follower is the only subprocess reaped in the interval.
+            let cpu = || -> Result<f64> {
+                let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+                ensure!(unsafe { libc::getrusage(libc::RUSAGE_CHILDREN, &mut usage) } == 0);
+                let sec = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 / 1e6;
+                Ok(sec(usage.ru_utime) + sec(usage.ru_stime))
+            };
+            let before = cpu()?;
+            let start = std::time::Instant::now();
+            std::thread::sleep(Duration::from_secs(31));
+            ensure!(unsafe { libc::kill(follow.id() as i32, libc::SIGINT) } == 0);
+            ensure!(follow.wait()?.success());
+            let wall = start.elapsed().as_secs_f64();
+            let used = cpu()? - before;
+            eprintln!(
+                "idle follow: {used:.4}s CPU / {wall:.3}s elapsed = {:.3}% of one core (includes initial page)",
+                100. * used / wall
+            );
+            profile(&["stop"], true)?;
+            ensure!(supervisor.wait()?.success());
+            return Ok(());
+        }
         // Signal only the live child we started, never a discovery PID.
         ensure!(unsafe { libc::kill(follow.id() as i32, libc::SIGINT) } == 0);
         ensure!(follow.wait()?.success());
@@ -400,6 +482,8 @@ mod component {
         );
         fs::remove_file(p.join("conflict"))?;
         for action in ["start", "stop", "restart", "ensure", "reload"] {
+            let missing = profile(&["resources", action, "demo.nobody"], false)?;
+            ensure!(missing["code"] == "not_found", "{action}: {missing}");
             ensure!(profile(&["resources", action, "demo.echo"], true)?["generation"] == 8);
         }
         profile(&["resources", "refresh"], true)?;
@@ -461,6 +545,25 @@ mod component {
         ensure!(profile(&["restart"], false)?["code"] == "unavailable");
         profile(&["status"], true)?;
         profile(&["stop"], true)?;
+        for _ in 0..2 {
+            ensure!(profile(&["status"], true)?["supervisor"] == "inactive");
+        }
+        // Mirror Manager's offline edit gate immediately after orphan stop.
+        {
+            let owner = fs::File::open(p.join("runtime/supervisor.lock"))?;
+            owner.try_lock()?;
+            let control = fs::File::open(p.join("runtime/control.guard"))?;
+            control.try_lock()?;
+            for path in ["lease", ".supervisor.json", "local.json"] {
+                ensure!(!p.join("runtime").join(path).try_exists()?, "{path}");
+            }
+            let config = p.join("server.toml");
+            fs::write(
+                &config,
+                format!("{}\n# offline edit\n", fs::read_to_string(&config)?),
+            )?;
+        }
+        profile(&["validate"], true)?;
         let mut unexpected = launch()?;
         // A direct native exit without acknowledged drain must fail supervision.
         fs::write(p.join("crash"), "")?;
@@ -580,26 +683,77 @@ mod component {
                 .context("no post-contention event")??
                 .contains("manage.restart")
         );
-        for cycle in 0..cycles {
-            if cycle > 0 {
-                (follower, lines) = following()?;
+        // Keep separate CLI processes querying throughout drain, retirement,
+        // replacement launch and readiness publication, not just before restart.
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| -> Result<()> {
+            use std::sync::atomic::Ordering;
+            let mut readers = vec![];
+            for args in [
+                &["status"][..],
+                &["stats"],
+                &["health"],
+                &["resources", "list"],
+                &["logs"],
+            ] {
+                let done = &done;
+                let p = &p;
+                readers.push(scope.spawn(move || -> Result<()> {
+                    let mut counts = std::collections::BTreeMap::new();
+                    loop {
+                        let result = cli(p, root, args).output()?;
+                        let v: Value = serde_json::from_slice(&result.stdout)?;
+                        let code = if result.status.success() {
+                            ensure!(v["ok"] == true);
+                            "ok"
+                        } else {
+                            ensure!(result.status.code() == Some(1) && v["ok"] == false);
+                            v["code"].as_str().context("unclassified refusal")?
+                        };
+                        ensure!(
+                            matches!(code, "ok" | "busy" | "unavailable"),
+                            "{args:?}: {v}"
+                        );
+                        *counts.entry(code.to_owned()).or_insert(0usize) += 1;
+                        if done.load(Ordering::Acquire) {
+                            break;
+                        }
+                    }
+                    eprintln!("restart window {args:?}: {counts:?}");
+                    Ok(())
+                }));
             }
-            let before = record()?["instance"].clone();
-            let reply = profile(&["restart"], true)?;
-            let after = record()?;
-            ensure!(
-                reply["ready"] == true && after["ready"] == true && before != after["instance"],
-                "restart {cycle}"
-            );
-            ended(&mut follower)?;
-            let result: Value = serde_json::from_str(
-                &lines
-                    .by_ref()
-                    .last()
-                    .context("missing replacement event")??,
-            )?;
-            ensure!(result["code"] == "instance_replaced", "{result}");
-        }
+            let result = (|| -> Result<()> {
+                for cycle in 0..cycles {
+                    if cycle > 0 {
+                        (follower, lines) = following()?;
+                    }
+                    let before = record()?["instance"].clone();
+                    let reply = profile(&["restart"], true)?;
+                    let after = record()?;
+                    ensure!(
+                        reply["ready"] == true
+                            && after["ready"] == true
+                            && before != after["instance"],
+                        "restart {cycle}"
+                    );
+                    ended(&mut follower)?;
+                    let result: Value = serde_json::from_str(
+                        &lines
+                            .by_ref()
+                            .last()
+                            .context("missing replacement event")??,
+                    )?;
+                    ensure!(result["code"] == "instance_replaced", "{result}");
+                }
+                Ok(())
+            })();
+            done.store(true, Ordering::Release);
+            for reader in readers {
+                reader.join().unwrap()?;
+            }
+            result
+        })?;
         eprintln!(
             "{cycles} restarts, {} concurrent commands under follow passed",
             rounds * 4
