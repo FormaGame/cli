@@ -53,6 +53,10 @@ impl Manager {
         Ok(names)
     }
     pub fn profile(&self, selection: Option<&str>) -> Result<Profile> {
+        self.resolve_profile(selection)
+            .context(Failure::InvalidProfile)
+    }
+    fn resolve_profile(&self, selection: Option<&str>) -> Result<Profile> {
         if let Some(name) = selection {
             schema::slug(name)?;
             let path: PathBuf = serde_json::from_slice(
@@ -134,6 +138,9 @@ impl Profile {
         &self.root
     }
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_private(path).context(Failure::InvalidProfile)
+    }
+    fn open_private(path: &Path) -> Result<Self> {
         ensure!(
             store::safe(path)? && path.is_dir(),
             "missing profile directory"
@@ -164,6 +171,9 @@ impl Profile {
         Ok(Self { root, name })
     }
     pub fn validate(&self) -> Result<Validated> {
+        self.validate_inner().context(Failure::InvalidProfile)
+    }
+    fn validate_inner(&self) -> Result<Validated> {
         ensure!(
             !store::safe(&self.root.join("server.json"))?,
             "legacy server.json conflicts with server.toml. Move it aside after manual migration"

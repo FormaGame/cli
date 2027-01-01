@@ -56,13 +56,13 @@ pub fn directory(p: &Path) -> Result<()> {
 }
 pub fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     ensure!(
-        !safe(path)? || path.is_file(),
+        !safe(path)? || path.symlink_metadata()?.is_file(),
         "expected regular output file"
     );
     let mut f = NamedTempFile::new_in(path.parent().unwrap())?;
     f.write_all(bytes)?;
     f.as_file().sync_all()?;
-    f.persist(path)?;
+    f.persist(path).map_err(|e| e.error)?;
     Ok(())
 }
 pub struct Store {

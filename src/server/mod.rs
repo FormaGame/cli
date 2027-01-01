@@ -1,6 +1,9 @@
 //! Dedicated-server supervision. CLI presentation is confined to the cli adapter.
 pub mod cli;
 mod control;
+mod coordination;
+pub use coordination::Failure;
+use coordination::{Budget, control_lock};
 mod install;
 mod platform;
 mod profile;

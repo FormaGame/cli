@@ -332,7 +332,7 @@ impl Manager {
     }
     // Live control rechecks the signed executable identity. Full content checks
     // run at install, validation and every launch, outside the drain deadline.
-    pub(super) fn running_image(&self, id: &str) -> Result<Installation> {
+    fn signed_image(&self, id: &str) -> Result<(Installation, String)> {
         let (directory, doc) = self.authenticated(id)?;
         let mut executable = directory.join("payload");
         let entry = doc["entrypoint"].as_str().unwrap();
@@ -347,15 +347,69 @@ impl Manager {
             .iter()
             .find(|row| row["path"] == entry)
             .context("unlisted executable")?;
+        Ok((
+            Installation {
+                digest: id.into(),
+                build: doc["buildId"].as_str().unwrap().into(),
+                executable,
+            },
+            row["sha256"].as_str().unwrap().to_owned(),
+        ))
+    }
+    pub(super) fn running_image(&self, id: &str) -> Result<Installation> {
+        let (i, expected) = self.signed_image(id)?;
         ensure!(
-            hash_file(&executable)? == row["sha256"],
+            hash_file(&i.executable)? == expected,
             "server executable changed. Refusing control"
         );
-        Ok(Installation {
-            digest: id.into(),
-            build: doc["buildId"].as_str().unwrap().into(),
-            executable,
-        })
+        Ok(i)
+    }
+
+    // Keep the verified Windows file open without write/delete sharing until
+    // the transaction ends. Reauthenticate the signed path and compare kernel
+    // file IDs under the guard before using the out-of-lock hash.
+    #[cfg(windows)]
+    pub(super) fn prepare_image(&self, id: &str) -> Result<(Installation, File)> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (i, expected) = self.signed_image(id)?;
+        regular(&i.executable)?;
+        let mut file = File::options()
+            .read(true)
+            .share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ)
+            .open(&i.executable)?;
+        ensure!(
+            hash_stream(&mut file)? == expected,
+            "server executable changed. Refusing control"
+        );
+        Ok((i, file))
+    }
+    #[cfg(windows)]
+    pub(super) fn recheck_image(&self, id: &str, held: &File) -> Result<Installation> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::*;
+        fn identity(f: &File) -> Result<(u32, u32, u32)> {
+            unsafe {
+                let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
+                ensure!(
+                    GetFileInformationByHandle(f.as_raw_handle(), &mut info) != 0
+                        && info.nNumberOfLinks == 1
+                        && (info.nFileIndexHigh != 0 || info.nFileIndexLow != 0),
+                    "cannot establish executable identity"
+                );
+                Ok((
+                    info.dwVolumeSerialNumber,
+                    info.nFileIndexHigh,
+                    info.nFileIndexLow,
+                ))
+            }
+        }
+        let (i, _) = self.signed_image(id)?;
+        regular(&i.executable)?;
+        ensure!(
+            identity(held)? == identity(&File::open(&i.executable)?)?,
+            "verified executable replaced before control"
+        );
+        Ok(i)
     }
     pub fn active(&self) -> Result<Option<Installation>> {
         let path = self.root.join("active");

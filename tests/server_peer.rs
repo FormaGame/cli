@@ -43,6 +43,7 @@ mod component {
         );
         ensure!(env::var_os("FAKE_SECRET").is_none());
         if profile.join("fail").exists() {
+            std::thread::sleep(Duration::from_millis(180));
             return Ok(());
         }
         if profile.join("stall").exists() {
@@ -60,13 +61,15 @@ mod component {
         let path = profile.join("runtime").join(&instance);
         let listener = UnixListener::bind(&path)?;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        let name = profile.file_name().unwrap().to_str().unwrap();
         let mut file = tempfile::NamedTempFile::new_in("runtime")?;
         serde_json::to_writer(
             &mut file,
-            &json!({"schema":1,"buildId":if profile.join("second").exists(){"test.second"}else{"test.peer"},"profile":"local","framework":"1.0.0","protocols":[1],"fingerprint":FP,"pid":pid,"instance":instance,"endpoint":instance}),
+            &json!({"schema":1,"buildId":if profile.join("second").exists(){"test.second"}else{"test.peer"},"profile":name,"framework":"1.0.0","protocols":[1],"fingerprint":FP,"pid":pid,"instance":instance,"endpoint":instance}),
         )?;
-        file.persist("runtime/local.json")?;
+        file.persist(format!("runtime/{name}.json"))?;
         let mut started = false;
+        let mut restarted = false;
         for stream in listener.incoming() {
             let mut s = stream?;
             if profile.join("crash").exists() {
@@ -117,7 +120,10 @@ mod component {
                         ensure!(req["body"]["sha256"] == sha(&fs::read("server.toml")?));
                         json!({"valid":true,"issues":[]})
                     }
-                    "logs.read" if req["body"]["after"] == 1 => json!({"dropped":0,"records":[]}),
+                    "logs.read" if req["body"]["after"] == 1 && restarted => {
+                        json!({"dropped":0,"records":[{"code":"manage.restart","source":"demo.echo","level":"info","sequence":2,"timeMs":6}]})
+                    }
+                    "logs.read" if req["body"]["after"] != 0 => json!({"dropped":0,"records":[]}),
                     "status" => {
                         json!({"state":"ready","players":0,"capacity":1,"maintenance":false})
                     }
@@ -125,7 +131,15 @@ mod component {
                         started = true;
                         json!({"state":"starting","ready":false})
                     }
-                    "readiness" => json!({"state":"ready","ready":true}),
+                    "readiness" => {
+                        // Simulate a permanent failure between the native ready
+                        // response and the supervisor's atomic publication.
+                        if profile.join("block-publication").exists() {
+                            fs::rename("runtime/.supervisor.json", "runtime/previous")?;
+                            fs::create_dir("runtime/.supervisor.json")?;
+                        }
+                        json!({"state":"ready","ready":true})
+                    }
                     "logs.read" => {
                         json!({"dropped":0,"records":[{"code":"loading_world","source":"engine","level":"info","sequence":1,"timeMs":5}]})
                     }
@@ -137,11 +151,15 @@ mod component {
                     }
                     "resources.manage" => {
                         ensure!(req["body"]["generation"] == 7);
+                        restarted |= req["body"]["action"] == "restart";
                         json!({"changed":true,"generation":8})
                     }
                     "shutdown" | "restart" => json!({"state":"draining"}),
                     _ => unreachable!(),
                 };
+                if method == "status" && profile.join("uncorrelated").exists() {
+                    id += 1;
+                }
                 let reply = serde_json::to_vec(
                     &json!({"body":body,"kind":"result","id":id,"method":method,"instance":instance,"v":1}),
                 )?;
@@ -329,6 +347,9 @@ mod component {
         }
         profile(&["start"], false)?;
         ensure!(profile(&["status"], true)?["state"] == "ready");
+        fs::write(p.join("uncorrelated"), "")?;
+        ensure!(profile(&["status"], false)?["code"] == "invalid_response");
+        fs::remove_file(p.join("uncorrelated"))?;
         let discovery = p.join("runtime/local.json");
         let bytes = fs::read(&discovery)?;
         let mut spoof: Value = serde_json::from_slice(&bytes)?;
@@ -437,7 +458,7 @@ mod component {
         orphan.kill()?;
         orphan.wait()?;
         profile(&["start"], false)?;
-        profile(&["restart"], false)?;
+        ensure!(profile(&["restart"], false)?["code"] == "unavailable");
         profile(&["status"], true)?;
         profile(&["stop"], true)?;
         let mut unexpected = launch()?;
@@ -466,8 +487,160 @@ mod component {
         ensure!(serde_json::from_slice::<Value>(&fs::read(&discovery)?)?["pid"] == direct.id());
         fs::set_permissions(&discovery, fs::Permissions::from_mode(0o600))?;
         let mut recovered = launch()?;
+        let mut events = BufReader::new(recovered.stdout.take().unwrap());
+        let drain = std::thread::spawn(move || std::io::copy(&mut events, &mut std::io::sink()));
+        let stress = env::var_os("FORMA_SERVER_STRESS").is_some();
+        let cycles = if stress { 50 } else { 1 };
+        let ended = |child: &mut std::process::Child| -> Result<()> {
+            for _ in 0..400 {
+                if let Some(status) = child.try_wait()? {
+                    ensure!(
+                        status.code() == Some(1),
+                        "unexpected follower exit {status}"
+                    );
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            child.kill()?;
+            child.wait()?;
+            anyhow::bail!("log reader did not retire its cursor")
+        };
+        let following = || -> Result<_> {
+            let mut child = cli(&p, root, &["logs", "--follow"])
+                .stdout(Stdio::piped())
+                .spawn()?;
+            let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+            let first: Value =
+                serde_json::from_str(&lines.next().context("no initial log page")??)?;
+            ensure!(
+                first["instance"] == record()?["instance"],
+                "unexpected log identity: {first}"
+            );
+            Ok((child, lines))
+        };
+        let other_port = UdpSocket::bind("127.0.0.1:0")?
+            .local_addr()?
+            .port()
+            .to_string();
+        run(&["new", "other", "--port", &other_port], true)?;
+        fs::write(root.join("other/second"), "")?;
+        let mut other = cli(&root.join("other"), root, &["start"])
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let mut other_lines = BufReader::new(other.stdout.take().unwrap()).lines();
+        for _ in 0..4 {
+            other_lines.next().context("other profile failed")??;
+        }
+        let path = p.join("runtime/control.guard");
+        let (mut follower, mut lines) = following()?;
+        let guard = fs::File::open(&path)?;
+        guard.lock()?;
+        run(&["--profile", "other", "status"], true)?;
+        run(&["--profile", "other", "stop"], true)?;
+        ensure!(other.wait()?.success());
+        ensure!(follower.try_wait()?.is_none());
+        drop(guard);
+        let rounds = if stress { 25 } else { 1 };
+        std::thread::scope(|scope| -> Result<()> {
+            let mut jobs = vec![];
+            for args in [
+                &["status"][..],
+                &["resources", "list"],
+                &["resources", "restart", "demo.echo"],
+                &["resources", "ensure", "demo.echo"],
+            ] {
+                let request = &profile;
+                jobs.push(scope.spawn(move || -> Result<()> {
+                    for _ in 0..rounds {
+                        request(args, true)?;
+                    }
+                    Ok(())
+                }));
+            }
+            for job in jobs {
+                job.join().unwrap()?;
+            }
+            Ok(())
+        })?;
+        ensure!(
+            follower.try_wait()?.is_none(),
+            "follow died during contention"
+        );
+        // Observe a real post-contention log page, not only a live reader process.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let event = lines.next();
+            let _ = tx.send((event, lines));
+        });
+        let (event, rest) = rx.recv_timeout(Duration::from_secs(30))?;
+        lines = rest;
+        ensure!(
+            event
+                .context("no post-contention event")??
+                .contains("manage.restart")
+        );
+        for cycle in 0..cycles {
+            if cycle > 0 {
+                (follower, lines) = following()?;
+            }
+            let before = record()?["instance"].clone();
+            let reply = profile(&["restart"], true)?;
+            let after = record()?;
+            ensure!(
+                reply["ready"] == true && after["ready"] == true && before != after["instance"],
+                "restart {cycle}"
+            );
+            ended(&mut follower)?;
+            let result: Value = serde_json::from_str(
+                &lines
+                    .by_ref()
+                    .last()
+                    .context("missing replacement event")??,
+            )?;
+            ensure!(result["code"] == "instance_replaced", "{result}");
+        }
+        eprintln!(
+            "{cycles} restarts, {} concurrent commands under follow passed",
+            rounds * 4
+        );
+        let (mut tail, _lines) = following()?;
         profile(&["stop"], true)?;
         ensure!(recovered.wait()?.success());
+        drain.join().unwrap()?;
+        ended(&mut tail)?;
+        let mut failed = launch()?;
+        fs::write(p.join("fail"), "")?;
+        let failure = profile(&["restart"], false)?;
+        ensure!(
+            failure["code"] == "startup_failed"
+                && failure["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("authenticate readiness"),
+            "{failure}"
+        );
+        ensure!(!failed.wait()?.success());
+        fs::remove_file(p.join("fail"))?;
+        fs::write(p.join("block-publication"), "")?;
+        let result = profile(&["start"], false)?;
+        fs::remove_file(p.join("block-publication"))?;
+        fs::remove_dir(p.join("runtime/.supervisor.json"))?;
+        fs::rename(
+            p.join("runtime/previous"),
+            p.join("runtime/.supervisor.json"),
+        )?;
+        ensure!(record()?["ready"] == false);
+        ensure!(profile(&["status"], true)?["state"] == "ready");
+        profile(&["stop"], true)?;
+        ensure!(
+            result["code"] == "startup_failed"
+                && result["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("publish readiness record"),
+            "{result}"
+        );
         Ok(())
     }
 }

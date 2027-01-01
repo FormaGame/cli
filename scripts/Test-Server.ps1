@@ -1,8 +1,9 @@
 # Run as an ordinary Windows user. Never force-kill a PID or alter a supplied installation.
 [CmdletBinding(DefaultParameterSetName='Native')]
 param(
-    [string]$Cli = (Join-Path $PSScriptRoot 'forma.exe'),
-    [string]$SdkRoot = (Join-Path $PSScriptRoot 'sdk\1.0.0'),
+    [string]$Cli,
+    [string]$SdkRoot,
+    [Parameter(ParameterSetName='Native')][ValidateRange(1,100)][int]$RestartCycles = 1,
     [string]$Workspace = [Environment]::GetFolderPath('LocalApplicationData'),
     [Parameter(Mandatory,ParameterSetName='Profile')][switch]$ProfileOnly,
     [Parameter(Mandatory,ParameterSetName='Native')][string]$Artifact,
@@ -11,6 +12,9 @@ param(
     [ValidateRange(1,65535)][int]$Port = 17777
 )
 $ErrorActionPreference = 'Stop'
+# Windows PowerShell 5.1 initializes PSScriptRoot after binding parameters.
+if (!$PSBoundParameters.ContainsKey('Cli')) { $Cli = Join-Path $PSScriptRoot 'forma.exe' }
+if (!$PSBoundParameters.ContainsKey('SdkRoot')) { $SdkRoot = Join-Path $PSScriptRoot 'sdk\1.0.0' }
 $Cli = (Resolve-Path -LiteralPath $Cli).Path
 $SdkRoot = (Resolve-Path -LiteralPath $SdkRoot).Path
 if (!$ProfileOnly) { $Artifact = (Resolve-Path -LiteralPath $Artifact).Path }
@@ -49,6 +53,40 @@ function Invoke-FormaServer([string[]]$Arguments) {
     if ($step -in 'new','players') { Save-Evidence $step @{ ok=$true } }
     else { Save-Evidence $step $result }
     return $result
+}
+function Test-FollowRestart([string]$Directory, [int]$Cycle, [string]$Before) {
+    $pages = Join-Path $folder "follow-$Cycle.jsonl"
+    $errors = Join-Path $folder "follow-$Cycle.stderr"
+    $watch = Start-Process -FilePath $Cli -ArgumentList 'server --json logs --follow' -WorkingDirectory $Directory -RedirectStandardOutput $pages -RedirectStandardError $errors -PassThru
+    try {
+        $null = $watch.Handle
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        do {
+            if ($watch.HasExited -or $timer.Elapsed.TotalSeconds -ge 40) { throw "No matching log page in $pages" }
+            Start-Sleep -Milliseconds 100
+        } until (Select-String -LiteralPath $pages -SimpleMatch $Before -Quiet)
+        $status = Invoke-FormaServer @('status')
+        if ($status.state -ne 'ready') { throw 'Unexpected server state during follow' }
+        $previous = @(Select-String -LiteralPath $pages -SimpleMatch 'manage.restart').Count
+        $null = Invoke-FormaServer @('resources','restart','demo.echo')
+        $timer.Restart()
+        do {
+            if ($watch.HasExited -or $timer.Elapsed.TotalSeconds -ge 40) { throw "Missing post-command restart log. Inspect $pages" }
+            Start-Sleep -Milliseconds 200
+        } until (@(Select-String -LiteralPath $pages -SimpleMatch 'manage.restart').Count -gt $previous)
+        $restart = Invoke-FormaServer @('restart')
+        if (!$watch.WaitForExit(40000) -or $watch.ExitCode -ne 1) { throw 'Expected explicit log cursor retirement' }
+        $last = Get-Content -LiteralPath $pages -Tail 1 | ConvertFrom-Json
+        if ($last.code -ne 'instance_replaced') { throw "Unexpected log follow result in $pages" }
+        $second = Invoke-FormaServer @('logs')
+        if (!$restart.ready -or !$second.instance -or $Before -eq $second.instance) { throw 'Replacement instance not verified' }
+        Save-Evidence 'follow-restart' @{ cycle=$Cycle; cursor=$last.code; ready=$true }
+        return $second
+    } finally {
+        # Only this test's own log reader can be cancelled here.
+        if (!$watch.HasExited) { $watch.Kill(); $watch.WaitForExit() }
+        $watch.Dispose()
+    }
 }
 function Test-Instance([string]$Name, [bool]$Resources) {
     $dir = Join-Path $folder $Name
@@ -97,9 +135,15 @@ function Test-Instance([string]$Name, [bool]$Resources) {
                 if ($entry.state -ne $expected -or $entry.generation -ne $change.generation) { throw "Unexpected $action result" }
             }
         }
-        $restart = Invoke-FormaServer @('restart')
-        $second = Invoke-FormaServer @('logs')
-        if (!$restart.ready -or !$second.instance -or $first.instance -eq $second.instance) { throw 'Replacement instance not verified' }
+        if ($Resources) {
+            for ($cycle=1; $cycle -le $RestartCycles; $cycle++) {
+                $first = Test-FollowRestart $dir $cycle $first.instance
+            }
+        } else {
+            $restart = Invoke-FormaServer @('restart')
+            $second = Invoke-FormaServer @('logs')
+            if (!$restart.ready -or !$second.instance -or $first.instance -eq $second.instance) { throw 'Replacement instance not verified' }
+        }
         $null = Invoke-FormaServer @('stop')
         if (!$process.WaitForExit(40000) -or $process.ExitCode -ne 0) { throw 'Supervisor did not exit cleanly' }
         $last = Invoke-FormaServer @('status')

@@ -144,9 +144,12 @@ pub fn run(args: Args) -> ExitCode {
                 .filter(|c| !c.is_control())
                 .collect();
             if json {
-                emit(
-                    json!({"error":message,"code":e.downcast_ref::<Rejection>().map_or("server_error",|r|r.code.as_str())}),
-                )
+                let code = e
+                    .downcast_ref::<Rejection>()
+                    .map(|r| r.code.as_str())
+                    .or_else(|| e.downcast_ref::<Failure>().map(|f| f.code()))
+                    .unwrap_or("server_error");
+                emit(json!({"error":message,"code":code}))
             } else {
                 eprintln!("Server error: {message}")
             }
@@ -197,13 +200,28 @@ fn execute(args: Args, emit: &mut dyn FnMut(Value)) -> Result<()> {
                     let stop = interrupt()?;
                     let mut instance = None;
                     loop {
-                        let page = m.request(&p, Operation::Logs(after))?;
-                        ensure!(
-                            instance
-                                .as_ref()
-                                .is_none_or(|previous| previous == &page["instance"]),
-                            "server restarted. Run logs again with a fresh cursor"
-                        );
+                        let page = match m.log_page(
+                            &p,
+                            after,
+                            instance.as_ref().and_then(Value::as_str),
+                            Instant::now() + Duration::from_secs(30),
+                            &stop,
+                        ) {
+                            Ok(page) => page,
+                            Err(e) if e.downcast_ref::<Failure>() == Some(&Failure::Cancelled) => {
+                                return Ok(());
+                            }
+                            Err(e)
+                                if follow
+                                    && (e.downcast_ref::<Failure>() == Some(&Failure::Busy)
+                                        || e.downcast_ref::<Rejection>()
+                                            .is_some_and(|r| r.code == "busy")) =>
+                            {
+                                std::thread::sleep(Duration::from_millis(150));
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        };
                         instance = Some(page["instance"].clone());
                         let records = page["records"].as_array().unwrap();
                         if let Some(row) = records.last() {

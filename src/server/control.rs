@@ -76,10 +76,10 @@ impl Session {
             .saturating_duration_since(Instant::now())
             .as_millis()
             .min(if method == "hello" { 10000 } else { 30000 }) as u64;
-        ensure!(
-            timeout > 0,
-            "control deadline reached. Re-query before retrying"
-        );
+        if timeout == 0 {
+            return Err(anyhow::Error::new(Failure::Timeout)
+                .context("control deadline reached. Re-query before retrying"));
+        }
         let request = json!({"v":1,"method":method,"kind":"request","instance":self.instance,"body":body,"id":self.id,"timeoutMs":timeout});
         schema::check(&schema::CONTROL, &request, "control request")?;
         let bytes = serde_json::to_vec(&request)?;
@@ -94,10 +94,9 @@ impl Session {
         ensure!((1..=65536).contains(&len), "invalid reply length");
         let mut data = vec![0; len as usize];
         self.stream.read_exact(&mut data)?;
-        ensure!(
-            Instant::now() < until && Instant::now() < self.deadline,
-            "late result. Re-query state"
-        );
+        if Instant::now() >= until || Instant::now() >= self.deadline {
+            return Err(anyhow::Error::new(Failure::Timeout).context("late result. Re-query state"));
+        }
         let reply = object(&data).map_err(|_| anyhow::anyhow!("malformed reply"))?;
         schema::check(&schema::CONTROL, &reply, "control reply")?;
         ensure!(

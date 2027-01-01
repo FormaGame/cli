@@ -72,6 +72,26 @@ Native owns `runtime/lease`. Hold `runtime/supervisor.lock` across restarts and 
 
 Read private `runtime/<profile>.json`. Check the approved build, process image and creation time, pipe server PID, operator, instance and protocol. Connect to `\\.\pipe\forma-<endpoint>` on Windows. Protocol 1 uses a four-byte little-endian length and at most 65536 UTF-8 JSON bytes. Send hello first and keep one request outstanding. A fresh ready response is required after replacement. For direct launches or a lost supervisor, use status then stop and start under supervision. Never relaunch on a lost response. A resource restart cycles running code. Reload asks the host to accept new files and may require a full restart if players are connected or policy, capabilities or client files changed.
 
+### Long-running Rust consumers
+
+Use a worker per profile and pass a monotonic deadline and a cancellation callback to `Manager::request_until`. The existing `request` method remains available. Keep `supervise` on a separate worker with its own stop signal and forward events promptly. Never hold a UI lock or a second copy of control.guard across these calls. The CLI serializes each full transaction with the profile's control.guard. Live tickets under runtime/.control-wait give waiting clients a turn before a new poll. The next admission reclaims unlocked tickets, including those left by an interrupted process. External tools must still honor control.guard.
+
+Use `Manager::log_page` with zero and no instance for a new stream. Keep the returned instance with the last sequence, even for an empty page. Pass both into subsequent calls. Release the worker between polls. Log following retries temporary contention and ends explicitly with `instance_replaced` when another instance takes over. Start a new stream with a zero cursor. A stopped server returns `unavailable`.
+
+Downcast errors to `forma::server::Rejection` for native codes and `forma::server::Failure` for local categories. The latter exposes `code()` for JSON clients. Use the following recovery rules.
+
+| Code | Response |
+| --- | --- |
+| `busy` | Back off and coalesce reads. Control admission waits up to ten seconds or the caller deadline. |
+| `timeout`, `cancelled` | Stop waiting. Check status and generations before considering another mutation. Cancellation during admission prevents dispatch. An in-flight transaction can finish under its original deadline. |
+| `instance_replaced` | Discard prior cursors and generations and authenticate a new session. |
+| `invalid_profile` | Check profile location, schema and pins. |
+| `startup_failed`, `shutdown_failed` | Inspect the lifecycle stage and the supervisor terminal. After publication failure, check status for a live native lease before any new launch. |
+| `unavailable` | Check supervisor, lease and discovery. A surviving native process can be stopped through authenticated control. |
+| `invalid_response` | Discard the connection. Investigate protocol or identity mismatch. |
+
+Cancellation is cooperative. The caller's deadline caps queue and protocol waits, while local filesystem operations and mandatory intent publication can take additional time. Keep automatic retries limited to read operations. Never replay a mutation based on a missing acknowledgement.
+
 ## Windows engineering test
 
 Use an ordinary Windows 11 x64 account. Extract the kit to a short local path outside any project. Check the ZIP digest against its handoff and follow README.txt to verify the contents before running scripts. Run the profile test from the extracted directory.
@@ -98,3 +118,15 @@ foreach ($file in 'artifact.json','artifact.sig','server.zip') {
 ```
 
 The suite uses a new workspace under LocalAppData and a disposable store. Use `-Workspace` for another short, writable directory. It runs Greybox and two-player sequentially on loopback. Keep clients disconnected. It exercises all 13 methods including the missing-connection denial. Inspect evidence.jsonl and the supervisor events in the printed directory. Review local output for paths and identities before sharing. For a leftover process set `$env:FORMA_DATA_DIR = Join-Path $folder 'store'` with `$folder` set to that directory, then use `.\forma.exe server status --profile two-player` and `.\forma.exe server stop --profile two-player` as appropriate for each profile. Once both have exited, archive evidence and remove only the disposable workspace and private bundle copy. No firewall change or engine checkout is needed.
+
+### C6–C8 regression
+
+From the extracted kit, run the default-path smoke in both Windows PowerShell 5.1 and PowerShell 7. Use a new working directory containing spaces and Unicode. Explicit `-Cli` and `-SdkRoot` overrides remain available. For the full test use the private bundle and independent approval values above.
+
+```powershell
+powershell.exe -NoProfile -File .\Test-Server.ps1 -ProfileOnly
+pwsh.exe -NoProfile -File .\Test-Server.ps1 -ProfileOnly
+.\Test-Server.ps1 -Artifact $bundle -PublicKey $key -ManifestSha256 $sha -RestartCycles 50
+```
+
+The two-player profile runs a log reader during status and demo.echo restart, checks that a new manage.restart event arrives, then restarts the host and checks cursor retirement and a different ready instance. Each cycle starts a fresh reader. Keep the printed evidence directory and follow logs private. Report any failed cycle with its supervisor stage. The test never stops a process using a PID read from a file.

@@ -59,6 +59,11 @@ jobs:
           FORMA_SDK_FIXTURES: ${{ github.workspace }}/.sdk-producer/dist/framework/1.0.0
           FORMA_SDK_EXTRACTED: ${{ github.workspace }}/.sdk-producer/dist/extracted
       - run: cargo build --release --locked --bin forma
+      - name: Exercise log following across 50 controlled restarts
+        if: runner.os == 'Linux'
+        env:
+          FORMA_SERVER_STRESS: '1'
+        run: cargo test --locked --release --test server_peer
       - name: Cross-build the Apple Silicon CLI
         if: runner.os == 'macOS'
         run: |
@@ -201,6 +206,7 @@ jobs:
 
           For server testing run .\\Test-Server.ps1 -ProfileOnly here first.
           See server.md for the signed engineering bundle and full Test-Server.ps1 command.
+          Add -RestartCycles 50 to that command for the C6-C8 regression run.
 
           2. Install Locally
           ------------------

@@ -40,3 +40,16 @@ try { $null = Get-ServerSha256 $sample }
 catch [IO.FileNotFoundException] { $missing = $true }
 if (!$missing) { throw 'Missing file was accepted' }
 Write-Host 'SHA-256 regression checks passed'
+
+# Use a fresh -File invocation, since dot sourcing can hide 5.1 binding bugs.
+$kit = Join-Path $Workspace ("test kit " + [char]235 + " " + [guid]::NewGuid().ToString("N"))
+$kitSdk = Join-Path $kit 'sdk/1.0.0'
+$null = [IO.Directory]::CreateDirectory((Join-Path $kit 'sdk'))
+Copy-Item -LiteralPath $Cli -Destination (Join-Path $kit 'forma.exe')
+Copy-Item -LiteralPath $SdkRoot -Destination $kitSdk -Recurse
+$entry = Join-Path $kit 'Test-Server.ps1'
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot '../scripts/Test-Server.ps1') -Destination $entry
+$shellPath = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
+& $shellPath -NoProfile -NonInteractive -File $entry -Workspace $Workspace -ProfileOnly
+if ($LASTEXITCODE -ne 0) { throw 'Default CLI or SDK path failed in a fresh PowerShell process' }
+Write-Host 'Default path checks passed'

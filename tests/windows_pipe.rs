@@ -204,6 +204,42 @@ mod win {
             dir.path().display(),
             child_temp.display()
         ));
+        if required {
+            // This account must be unelevated for the production ACL checks.
+            use forma::server::{Failure, Manager, Operation};
+            use std::time::Duration;
+            let manager = Manager::at(dir.path().join("servers")).unwrap();
+            let profile = manager.create(dir.path(), "waiter", 7777).unwrap();
+            let blocker =
+                fs::File::create_new(profile.path().join("runtime/control.guard")).unwrap();
+            blocker.try_lock().unwrap();
+            let start = Instant::now();
+            let cancel = || start.elapsed() >= Duration::from_millis(50);
+            let err = manager
+                .request_until(
+                    &profile,
+                    Operation::Status,
+                    start + Duration::from_secs(5),
+                    &cancel,
+                )
+                .unwrap_err();
+            assert_eq!(err.downcast_ref::<Failure>(), Some(&Failure::Cancelled));
+            let err = manager
+                .request_until(
+                    &profile,
+                    Operation::Status,
+                    Instant::now() + Duration::from_millis(50),
+                    &|| false,
+                )
+                .unwrap_err();
+            assert_eq!(err.downcast_ref::<Failure>(), Some(&Failure::Timeout));
+            drop(blocker);
+            assert_eq!(
+                manager.request(&profile, Operation::Status).unwrap()["supervisor"],
+                "inactive"
+            );
+            log_line("Stage 2: control guard cancellation, deadline and recovery passed");
+        }
         let root = dir.path().join("Forma ë");
         let inner = root.join("Forma/Binaries/Win64/Forma.exe");
         fs::create_dir_all(inner.parent().unwrap())
