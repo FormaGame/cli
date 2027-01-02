@@ -27,6 +27,7 @@ jobs:
           ref: 428e49afaa91c4aca8e7aeafe2b2f513f767ea7c
           path: .sdk-producer
           persist-credentials: false
+      - name: Check out approved 09I recipes
       - name: Generate SDK distribution fixtures
         working-directory: .sdk-producer
         shell: python {0}
