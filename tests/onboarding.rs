@@ -232,3 +232,15 @@ fn private_deployment_transactions() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(unix)]
+#[path = "support/official.rs"]
+mod official;
+#[cfg(unix)]
+#[test]
+fn official_deployments() -> anyhow::Result<()> {
+    if let Some(root) = std::env::var_os("FORMA_PACKS") {
+        official::exercise(Path::new(&root), tempfile::tempdir()?.path())?;
+    }
+    Ok(())
+}

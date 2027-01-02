@@ -1,6 +1,39 @@
 # Local dedicated servers
 
-## First server
+## Managed server
+
+An installer can register a combined engineering bundle once per operator. See the [09G distribution handoff](../09G-receipt.md) for the required approvals. Keep the verified directory in place. Once registered, run these commands from a writable parent outside any project.
+
+```sh
+forma server create my-server --preview
+forma server create my-server
+cd my-server
+forma server doctor
+forma server start
+```
+
+With a registered bundle, start checks Manager ownership and launches the verified component if needed. Use `server manage` to run it in the foreground. Neither command opens a browser. `start --headless` and `start --unattended` retain Manager supervision. Use `start --provider` only where the provider already runs Manager. Keep the server terminal open. Use `server status`, `server restart` and `server stop` from another terminal in the profile directory.
+
+### Import an existing profile
+
+Stop the server and its supervisor. Inside the private profile, run `forma server import --preview --json`. Check the path, packages and fingerprint. Run `forma server import --expected PROFILE_SHA256` with the returned `profileSha256`. You can also pass the folder as an argument. Registration keeps the folder in place and materializes missing resources from verified local sources. Keep the original folder. Registration refuses a conflicting name.
+
+### Packages and settings
+
+Use `forma server create poll --recipe forma.voting --packs PATH_TO_PACKS --prepare-only` to prepare an offline profile without a server build. Use the reviewed Packs root, or omit `--packs` for a registered bundle or a catalog beside the executable. Available recipes are `forma.base`, `forma.empty` and `forma.voting`.
+
+`server packages --json` reads the offline inventory. `server resources list` queries a running instance. To replace the complete package set and its operator policies, stop the instance, back up custom changes and run
+
+```sh
+forma server deploy --recipe forma.voting --preview --json
+forma server deploy --recipe forma.voting --expected PROFILE_SHA256
+```
+
+Use the digest from `current.profileSha256`. Pass the same optional `--settings settings.json` on both commands for overrides such as `{"demo.voting":{"voting.question":"Next map?"}}`. Review permissions and files before applying. Redeployment replaces the whole experience and operator directory, including local changes. Choosing Base clears gameplay packages. Start the server again after deployment. If interrupted, stop all launchers and run `forma server recover` from the profile. Keep the private backups.
+
+For an ordinary configuration edit use `forma server edit changes.json --expected PROFILE_SHA256` with the digest from `server packages --json`. A patch such as `{"port":7778}` preserves other settings. To migrate a legacy moderation ledger, stop the server, back up the profile and run `forma server import-bans` with the approved 09F runtime active. Verify the new ledger and timestamped original in `data`. Only use `--none` for an absent ledger after independently confirming there have never been bans. Restore missing history from backups.
+
+## Standalone server
 
 You can prepare a server now with just the CLI. In a folder outside any game project, run
 

@@ -15,7 +15,7 @@ pub fn document(raw: &[u8]) -> Result<Value> {
 }
 
 // SDK package.encode uses ASCII escapes (including surrogate pairs) and LF.
-fn encoded(doc: &Value) -> Result<Vec<u8>> {
+pub(super) fn encoded(doc: &Value) -> Result<Vec<u8>> {
     use std::fmt::Write;
     // Python uses scientific notation outside [1e-4, 1e16), with
     // signed exponents padded to two digits. Preserve 1 versus 1.0.

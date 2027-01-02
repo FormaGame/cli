@@ -1,4 +1,7 @@
 #[cfg(windows)]
+#[path = "support/official.rs"]
+mod official;
+#[cfg(windows)]
 #[path = "support/provision.rs"]
 mod provision;
 
@@ -119,6 +122,7 @@ mod win {
 
     pub fn parent() {
         let args: Vec<std::ffi::OsString> = env::args_os().skip(1).collect();
+        let mut packs = None;
         let mut required = false;
         let mut sdk: Option<std::ffi::OsString> = None;
         let mut diag: Option<PathBuf> = None;
@@ -128,6 +132,9 @@ mod win {
             if args[i] == "--required" {
                 required = true;
                 sdk = args.get(i + 1).cloned();
+                i += 2;
+            } else if args[i] == "--packs" {
+                packs = args.get(i + 1).map(PathBuf::from);
                 i += 2;
             } else if args[i] == "--diag" {
                 diag = args.get(i + 1).map(PathBuf::from);
@@ -209,6 +216,10 @@ mod win {
             child_temp.display()
         ));
         if required {
+            if let Some(root) = packs {
+                log_line("Stage 2: 09I recipes and in-place import");
+                super::official::exercise(&root, dir.path()).expect("official recipes");
+            }
             // This account must be unelevated for the production ACL checks.
             use forma::server::{Failure, Manager, Operation};
             use std::time::Duration;

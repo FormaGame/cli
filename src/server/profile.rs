@@ -32,7 +32,7 @@ pub(super) const DIRS: [&str; 7] = [
     "runtime",
 ];
 impl Manager {
-    fn index(&self, name: &str) -> PathBuf {
+    pub(super) fn index(&self, name: &str) -> PathBuf {
         self.root.join("profiles").join(format!("{name}.json"))
     }
     pub fn list(&self) -> Result<Vec<String>> {
@@ -73,12 +73,21 @@ impl Manager {
             let cwd = std::env::current_dir()?;
             let root = cwd
                 .ancestors()
-                .find(|p| p.join("server.toml").exists())
+                .find(|p| p.join("server.toml").exists() || p.join(".deployment.json").exists())
                 .context("enter a profile folder or use --profile NAME")?;
             Profile::open(root)
         }
     }
     pub fn create(&self, parent: &Path, name: &str, port: u16) -> Result<Profile> {
+        self.create_with(parent, name, port, |_| Ok(()))
+    }
+    pub(super) fn create_with(
+        &self,
+        parent: &Path,
+        name: &str,
+        port: u16,
+        prepare: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<Profile> {
         schema::slug(name)?;
         ensure!(port > 0, "port must be 1–65535");
         let _lock = guard(&self.root.join("profiles.guard"))?;
@@ -113,11 +122,15 @@ impl Manager {
             .replace("profile = \"greybox\"", &format!("profile = \"{name}\""))
             .replace("port = 7777", &format!("port = {port}"));
         store::atomic(&stage.join("server.toml"), text.as_bytes())?;
+        prepare(&stage)?;
         Profile::open(&stage)?.validate()?;
         ensure!(!store::safe(&target)?, "profile destination appeared");
         fs::rename(&stage, &target)?;
-        store::atomic(&index, &serde_json::to_vec(&target)?)
-            .context("profile created but registration failed. Enter the folder to use it")?;
+        if let Err(err) = store::atomic(&index, &serde_json::to_vec(&target)?) {
+            fs::rename(&target, &stage)
+                .context("registration failed. Recover the prepared folder with server import")?;
+            return Err(err);
+        }
         Profile::open(&target)
     }
 }
@@ -171,12 +184,18 @@ impl Profile {
         Ok(Self { root, name })
     }
     pub fn validate(&self) -> Result<Validated> {
-        self.validate_inner(true).context(Failure::InvalidProfile)
+        self.validate_inner(true, None)
+            .context(Failure::InvalidProfile)
     }
     pub(super) fn read_only(&self) -> Result<Validated> {
-        self.validate_inner(false).context(Failure::InvalidProfile)
+        self.validate_inner(false, None)
+            .context(Failure::InvalidProfile)
     }
-    fn validate_inner(&self, probe: bool) -> Result<Validated> {
+    pub(super) fn validate_inner(
+        &self,
+        probe: bool,
+        candidate: Option<&[u8]>,
+    ) -> Result<Validated> {
         ensure!(
             !store::safe(&self.root.join("server.json"))?,
             "legacy server.json conflicts with server.toml. Move it aside after manual migration"
@@ -210,7 +229,13 @@ impl Profile {
         }
         let config = self.root.join("server.toml");
         protected(&config).context("protect server.toml")?;
-        let raw = data(&config, 1 << 20).context("restore server.toml")?;
+        let raw = match candidate {
+            Some(bytes) => {
+                ensure!(bytes.len() <= 1 << 20, "profile too large");
+                bytes.to_vec()
+            }
+            None => data(&config, 1 << 20).context("restore server.toml")?,
+        };
         let t: toml::Value = toml::from_str(std::str::from_utf8(&raw)?).map_err(|e| {
             anyhow::anyhow!(
                 "server.toml: invalid syntax near byte {}",
@@ -307,7 +332,7 @@ impl Profile {
         })
     }
 }
-fn protected(path: &Path) -> Result<()> {
+pub(super) fn protected(path: &Path) -> Result<()> {
     regular(path)?;
     #[cfg(unix)]
     {

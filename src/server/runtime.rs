@@ -676,6 +676,7 @@ impl Manager {
                 error.context(Failure::Startup)
             }
         })?;
+        let _pin = self.pin_runtime()?;
         let mut stage = "startup";
         let mut prior: Option<String> = None;
         let result = (|| -> Result<()> {
@@ -683,6 +684,7 @@ impl Manager {
                 if cancel() {
                     bail!(Failure::Cancelled)
                 }
+                super::provisioning::recovered(p)?;
                 stage = "prepare profile";
                 let until = Instant::now() + timeout;
                 let setup = control_lock(&p.runtime(), Budget { end: until, cancel })?;
@@ -715,71 +717,7 @@ impl Manager {
                 if store::safe(&log)? {
                     regular(&log).context("restore a regular profile log")?;
                 }
-                let mut cmd = Command::new(&i.executable);
-                cmd.current_dir(&p.root)
-                    .env_clear()
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null());
-                for key in [
-                    "SystemRoot",
-                    "WINDIR",
-                    "TEMP",
-                    "TMP",
-                    "TMPDIR",
-                    "HOME",
-                    "LOCALAPPDATA",
-                    "USERPROFILE",
-                    "APPDATA",
-                    "ProgramData",
-                    "ProgramFiles",
-                    "ProgramFiles(x86)",
-                    "SystemDrive",
-                    "NUMBER_OF_PROCESSORS",
-                    "PROCESSOR_ARCHITECTURE",
-                    "COMPUTERNAME",
-                    "USERNAME",
-                    "LANG",
-                    "LC_ALL",
-                ] {
-                    if let Some(v) = std::env::var_os(key) {
-                        cmd.env(key, v);
-                    }
-                }
-                #[cfg(unix)]
-                {
-                    let mut arg = std::ffi::OsString::from("-FormaProfile=");
-                    arg.push(&p.root);
-                    cmd.arg(arg);
-                }
-                #[cfg(windows)]
-                {
-                    use std::os::windows::process::CommandExt;
-                    let path = p.root.to_str().context("profile path must be Unicode")?;
-                    let path = path.strip_prefix(r"\\?\").unwrap_or(path);
-                    ensure!(
-                        path.as_bytes().get(1) == Some(&b':') && !path.contains(['"', '\n', '\r']),
-                        "use a local Windows profile directory"
-                    );
-                    // FParse needs the quote after '='. No shell or untrusted switches.
-                    cmd.raw_arg(format!("-FormaProfile=\"{path}\""));
-                    if let Some(root) = std::env::var_os("SystemRoot") {
-                        cmd.env("PATH", PathBuf::from(root).join("System32"));
-                    }
-                }
-                cmd.arg("-unattended");
-                #[cfg(unix)]
-                {
-                    use std::os::unix::process::CommandExt;
-                    cmd.process_group(0);
-                }
-                #[cfg(windows)]
-                {
-                    use std::os::windows::process::CommandExt;
-                    cmd.creation_flags(
-                        windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP,
-                    );
-                }
+                let mut cmd = native_command(p, &i)?;
                 ensure!(
                     config.digest == p.validate()?.digest,
                     "configuration changed while preparing launch. Validate again"
@@ -1004,7 +942,73 @@ impl Manager {
 
 // Probe without creating or retaining native ownership. Unreal opens with
 // share mode zero and DELETE_ON_CLOSE. A leftover unlocked file is harmless.
-fn leased(p: &Profile) -> Result<bool> {
+fn native_command(p: &Profile, i: &Installation) -> Result<Command> {
+    let mut cmd = Command::new(&i.executable);
+    cmd.current_dir(&p.root)
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    for key in [
+        "SystemRoot",
+        "WINDIR",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "HOME",
+        "LOCALAPPDATA",
+        "USERPROFILE",
+        "APPDATA",
+        "ProgramData",
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "SystemDrive",
+        "NUMBER_OF_PROCESSORS",
+        "PROCESSOR_ARCHITECTURE",
+        "COMPUTERNAME",
+        "USERNAME",
+        "LANG",
+        "LC_ALL",
+    ] {
+        if let Some(v) = std::env::var_os(key) {
+            cmd.env(key, v);
+        }
+    }
+    #[cfg(unix)]
+    {
+        let mut arg = std::ffi::OsString::from("-FormaProfile=");
+        arg.push(&p.root);
+        cmd.arg(arg);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let path = p.root.to_str().context("profile path must be Unicode")?;
+        let path = path.strip_prefix(r"\\?\").unwrap_or(path);
+        ensure!(
+            path.as_bytes().get(1) == Some(&b':') && !path.contains(['"', '\n', '\r']),
+            "use a local Windows profile directory"
+        );
+        // FParse needs the quote after '='. No shell or untrusted switches.
+        cmd.raw_arg(format!("-FormaProfile=\"{path}\""));
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            cmd.env("PATH", PathBuf::from(root).join("System32"));
+        }
+    }
+    cmd.arg("-unattended");
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP);
+    }
+    Ok(cmd)
+}
+pub(super) fn leased(p: &Profile) -> Result<bool> {
     let path = p.runtime().join("lease");
     match File::open(&path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -1029,7 +1033,7 @@ fn leased(p: &Profile) -> Result<bool> {
 }
 // A nonblocking shared probe cannot be mistaken for exclusive ownership
 // by another observer. Only supervise() acquires the exclusive lock.
-fn supervised(p: &Profile) -> Result<bool> {
+pub(super) fn supervised(p: &Profile) -> Result<bool> {
     let path = p.runtime().join("supervisor.lock");
     if !store::safe(&path)? {
         return Ok(false);
@@ -1115,6 +1119,121 @@ impl Profile {
         );
         fs::remove_file(self.discovery())?;
         Ok(())
+    }
+}
+
+impl Manager {
+    /// Native 09F exclusively owns the ledger, backup, and instance lease.
+    /// This command never starts a normal server or retries a migration.
+    pub fn import_bans(&self, p: &Profile, empty_history: bool) -> Result<Value> {
+        super::provisioning::recovered(p)?;
+        let _locks = super::provisioning::offline(p)?;
+        let config = p.validate()?;
+        let _pin = self.pin_runtime()?;
+        let installed = self.install(None, false)?;
+        let path = p.root.join("data/moderation.json");
+        let present = store::safe(&path)?;
+        ensure!(
+            present != empty_history,
+            "Use --none only after confirming there was never a ban and no ledger exists"
+        );
+        let prior = if present {
+            profile::protected(&path)?;
+            let raw = data(&path, 32 << 20)?;
+            let old = object(&raw)?;
+            ensure!(
+                old.as_object().unwrap().len() == 2
+                    && old["version"] == 1
+                    && old["records"].is_array(),
+                "already migrated or ambiguous ledger"
+            );
+            Some((crate::cache::digest(&raw), old))
+        } else {
+            None
+        };
+        let backups = || -> Result<std::collections::BTreeSet<PathBuf>> {
+            let mut paths = std::collections::BTreeSet::new();
+            let base = p.root.join("data");
+            if store::safe(&base)? {
+                for file in fs::read_dir(base)? {
+                    let f = file?;
+                    if f.file_name()
+                        .to_str()
+                        .and_then(|s| s.strip_prefix("moderation.json.before-"))
+                        .is_some_and(|n| n.parse::<u64>().is_ok())
+                    {
+                        paths.insert(f.path());
+                    }
+                }
+            }
+            Ok(paths)
+        };
+        let before = backups()?;
+        let mut cmd = native_command(p, &installed)?;
+        cmd.arg(if empty_history {
+            "-FormaImportBans=none"
+        } else {
+            "-FormaImportBans"
+        });
+        ensure!(
+            p.validate()?.digest == config.digest && !leased(p)?,
+            "profile changed or server active"
+        );
+        let status = cmd.status().context("failed to invoke native migration")?;
+        ensure!(
+            status.success(),
+            "native ban migration failed ({status}). Review profile logs and original history before retry"
+        );
+        profile::protected(&path)?;
+        let ledger = object(&data(&path, 32 << 20)?)?;
+        deployment::moderation(
+            &ledger,
+            p.name(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_millis() as u64,
+        )?;
+        ensure!(
+            !empty_history || ledger["generation"] == 0,
+            "unexpected moderation history"
+        );
+        if let Some((sha, old)) = prior {
+            let copies = backups()?;
+            let mut new = copies.difference(&before);
+            let copy = new.next().context("native migration backup missing")?;
+            profile::protected(copy)?;
+            ensure!(
+                new.next().is_none() && hash_file(copy)? == sha,
+                "native migration backup mismatch"
+            );
+            ensure!(
+                old["records"].as_array().unwrap().len()
+                    == ledger["records"].as_array().unwrap().len(),
+                "migration lost records"
+            );
+            for (legacy, active) in old["records"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .zip(ledger["records"].as_array().unwrap())
+            {
+                let mut expected = legacy.clone();
+                let actor = legacy["by"].as_str().context("legacy actor missing")?;
+                expected["by"] = json!(if actor == "operator" {
+                    "operator:local".into()
+                } else {
+                    format!("resource:{actor}")
+                });
+                if legacy["reason"]
+                    .as_str()
+                    .is_some_and(|s| s.trim().is_empty())
+                {
+                    expected["reason"] = json!("no reason was written down");
+                }
+                ensure!(&expected == active, "migration record mismatch");
+            }
+        }
+        Ok(json!({"profile":p.name(),"generation":ledger["generation"],"migrated":true}))
     }
 }
 

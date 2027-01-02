@@ -1,3 +1,4 @@
+use super::provisioning::{Bundle, Catalog, Create};
 use super::*;
 use clap::Subcommand;
 use std::{
@@ -31,8 +32,110 @@ struct Artifact {
     #[arg(long, requires = "artifact")]
     manifest_sha256: Option<String>,
 }
+#[derive(clap::Args)]
+struct RecipeArgs {
+    #[arg(long, default_value = "forma.base")]
+    recipe: String,
+    /// Root of the reviewed 09I distribution
+    #[arg(long)]
+    packs: Option<PathBuf>,
+    /// JSON object keyed by package, then dotted setting name
+    #[arg(long)]
+    settings: Option<PathBuf>,
+    #[arg(long)]
+    preview: bool,
+}
+impl RecipeArgs {
+    fn plan(&self, m: &Manager) -> Result<provisioning::Prepared> {
+        let catalog = if let Some(path) = &self.packs {
+            Catalog::open(path)?
+        } else if let Some(bundle) = m.bundle()? {
+            bundle.catalog()?
+        } else {
+            Catalog::open(
+                &std::env::current_exe()?
+                    .parent()
+                    .context("missing program directory")?
+                    .join("packs"),
+            )?
+        };
+        let settings = match &self.settings {
+            Some(path) => object(&data(path, 1 << 20)?)?,
+            None => json!({}),
+        };
+        catalog.prepare(&self.recipe, &settings)
+    }
+}
 #[derive(Subcommand)]
 enum Command {
+    /// Create an approved deployment. Defaults to the official Base recipe.
+    Create {
+        name: String,
+        #[arg(long, default_value_t = 7777)]
+        port: u16,
+        #[command(flatten)]
+        recipe: RecipeArgs,
+        #[command(flatten)]
+        source: Artifact,
+        /// Prepare a validated offline profile without acquiring a runtime
+        #[arg(long, conflicts_with = "artifact")]
+        prepare_only: bool,
+    },
+    /// Register a private external profile in place
+    Import {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        #[arg(long)]
+        preview: bool,
+        #[arg(long)]
+        expected: Option<String>,
+    },
+    /// Explicit offline native migration. Use --none only to attest no history.
+    ImportBans {
+        name: Option<String>,
+        #[arg(long)]
+        none: bool,
+    },
+    /// Register a verified combined engineering distribution
+    Bundle {
+        directory: PathBuf,
+        #[arg(long)]
+        inventory_sha256: String,
+        #[arg(long)]
+        public_key: String,
+        #[arg(long)]
+        check: bool,
+    },
+    /// Review or replace the stopped profile's package set and policy
+    Deploy {
+        #[command(flatten)]
+        recipe: RecipeArgs,
+        #[arg(long)]
+        expected: Option<String>,
+    },
+    Packages,
+    Recover,
+    /// Start the verified local Manager in the foreground
+    Manage {
+        #[arg(long)]
+        headless: bool,
+        #[arg(long)]
+        unattended: bool,
+    },
+    Doctor,
+    /// Change ordinary profile fields without regenerating server.toml
+    Edit {
+        file: PathBuf,
+        #[arg(long)]
+        expected: String,
+    },
+    /// Reselect a previous verified immutable runtime
+    Rollback {
+        digest: String,
+    },
+    RemoveUnused {
+        digest: String,
+    },
     /// Verify or activate an approved server build
     Install(Artifact),
     /// Verify a side-by-side replacement for future launches
@@ -55,6 +158,14 @@ enum Command {
     },
     /// Start and supervise in the foreground. Ctrl+C requests shutdown
     Start {
+        /// The authenticated provider owns Manager supervision
+        #[arg(long)]
+        provider: bool,
+        /// Do not open a browser. Manager remains required for managed installs.
+        #[arg(long)]
+        headless: bool,
+        #[arg(long)]
+        unattended: bool,
         #[arg(long,default_value_t=120,value_parser=clap::value_parser!(u64).range(1..=3600))]
         timeout: u64,
     },
@@ -160,6 +271,7 @@ pub fn run(args: Args) -> ExitCode {
 fn execute(args: Args, emit: &mut dyn FnMut(Value)) -> Result<()> {
     let m = Manager::open()?;
     let selected = args.profile.as_deref();
+    let update = matches!(args.command, Command::Update { .. });
     let check = matches!(args.command, Command::Update { check: true, .. });
     let output = match args.command {
         Command::Install(source) | Command::Update { source, .. } => {
@@ -169,8 +281,110 @@ fn execute(args: Args, emit: &mut dyn FnMut(Value)) -> Result<()> {
                 key: source.public_key.unwrap(),
                 digest: source.manifest_sha256.unwrap(),
             });
+            let input = match input {
+                None if update => m.bundle()?.as_ref().map(Bundle::server).transpose()?,
+                other => other,
+            };
             let i = m.install(input.as_ref(), check)?;
             json!({"build":i.build,"manifestSha256":i.digest,"activated":input.is_some() && !check,"source":if input.is_some(){"engineering"}else{"installed only"}})
+        }
+        Command::Bundle {
+            directory,
+            inventory_sha256,
+            public_key,
+            check,
+        } => {
+            let bundle = Bundle {
+                root: directory.canonicalize()?,
+                inventory_sha256,
+                server_public_key: public_key,
+            };
+            let installed = m.install_bundle(&bundle, check)?;
+            json!({"build":installed.build,"activated":!check,"manager":"verified"})
+        }
+        Command::Create {
+            name,
+            port,
+            recipe,
+            source,
+            prepare_only,
+        } => {
+            ensure!(selected.is_none(), "omit --profile");
+            schema::slug(&name)?;
+            ensure!(port != 0, "invalid port");
+            let plan = recipe.plan(&m)?;
+            let source = source.artifact.map(|directory| Source {
+                directory,
+                key: source.public_key.unwrap(),
+                digest: source.manifest_sha256.unwrap(),
+            });
+            let parent = std::env::current_dir()?;
+            let request = Create {
+                parent: &parent,
+                name: &name,
+                port,
+                plan: &plan,
+                source: source.as_ref(),
+            };
+            if recipe.preview {
+                m.preview_creation(&request, prepare_only)?
+            } else {
+                let cancel = interrupt()?;
+                let p = if prepare_only {
+                    m.create_prepared(&parent, &name, port, &plan, &cancel, emit)?
+                } else {
+                    m.provision_server(request, &cancel, emit)?
+                };
+                json!({"created":p.path(),"recipe":recipe.recipe,"preparedOnly":prepare_only,"profileSha256":deployment::profile_digest(&p)?})
+            }
+        }
+        Command::Import {
+            path,
+            preview,
+            expected,
+        } => {
+            ensure!(selected.is_none(), "omit --profile");
+            let info = m.preview_import(&path)?;
+            if preview {
+                info
+            } else {
+                let p = m.import_profile(
+                    &path,
+                    expected
+                        .as_deref()
+                        .unwrap_or(info["profileSha256"].as_str().unwrap()),
+                )?;
+                json!({"registered":p.name(),"path":p.path(),"copied":false})
+            }
+        }
+        Command::ImportBans { name, none } => {
+            ensure!(name.is_none() || selected.is_none(), "choose one profile");
+            m.import_bans(&m.profile(name.as_deref().or(selected))?, none)?
+        }
+        Command::Manage { .. } => {
+            m.run_manager()?;
+            json!({"manager":"stopped"})
+        }
+        Command::Doctor => {
+            let bundle = m.bundle()?;
+            if let Some(b) = &bundle {
+                b.inspect()?;
+            }
+            let profile = if selected.is_some()
+                || std::env::current_dir()?
+                    .ancestors()
+                    .any(|p| p.join("server.toml").exists())
+            {
+                m.profile(selected)?.packages()?
+            } else {
+                Value::Null
+            };
+            json!({"fingerprint":FINGERPRINT,"runtime":m.active()?,"manager":if bundle.is_some(){"verified"}else{"unregistered"},"profiles":m.list()?,"profile":profile,"availableBytes":storage(&m.root)?})
+        }
+        Command::Rollback { digest } => json!({"active":m.activate_installed(&digest)?}),
+        Command::RemoveUnused { digest } => {
+            m.remove_unused(&digest)?;
+            json!({"removed":digest})
         }
         Command::New { name, port } => {
             ensure!(selected.is_none(), "use new NAME without --profile");
@@ -193,7 +407,37 @@ fn execute(args: Args, emit: &mut dyn FnMut(Value)) -> Result<()> {
                     );
                     json!({"profile":p.name(),"valid":true,"address":v.address,"order":v.order,"installation":i.map(|i|i.build),"fingerprint":FINGERPRINT})
                 }
-                Command::Start { timeout } => {
+                Command::Packages => p.packages()?,
+                Command::Edit { file, expected } => {
+                    json!({"profileSha256":p.edit(&expected,&object(&data(&file,1<<20)?)?)?})
+                }
+                Command::Recover => {
+                    p.recover_deployment()?;
+                    json!({"recovered":true})
+                }
+                Command::Deploy { recipe, expected } => {
+                    let plan = recipe.plan(&m)?;
+                    if recipe.preview {
+                        json!({"plan":plan.preview(),"current":p.packages()?})
+                    } else {
+                        p.deploy(
+                            &expected
+                                .context("review --preview and pass --expected PROFILE_SHA256")?,
+                            &plan,
+                            &interrupt()?,
+                            emit,
+                        )?
+                    }
+                }
+                Command::Start {
+                    timeout,
+                    provider,
+                    headless: _,
+                    unattended: _,
+                } => {
+                    if !provider && m.bundle()?.is_some() {
+                        m.ensure_manager()?;
+                    }
                     return m.supervise(&p, Duration::from_secs(timeout), &interrupt()?, emit);
                 }
                 Command::Logs { follow, mut after } => {

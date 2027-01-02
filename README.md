@@ -34,7 +34,9 @@ See [SDK setup and recovery](docs/development.md) and [client integration](docs/
 
 ## Set up a local server
 
-Run `forma server new my-server`, enter the new folder and run `forma server validate`. This creates a private Greybox profile with no gameplay packages. Starting it requires a separately approved protocol 1 server build. Use a signed 09D engineering bundle. The older 08C and 08D packages are incompatible. See [server setup and troubleshooting](docs/server.md).
+With a verified Forma Server bundle registered, run `forma server create my-server`, enter the folder and run `forma server start`. The default recipe is `forma.base`. Use `forma server import --preview` inside an existing profile to review it for registration.
+
+For a standalone profile without a runtime or recipe catalog, use `forma server new my-server`. Engineering builds require independent approval. A public combined installer is still pending. See [server setup and troubleshooting](docs/server.md).
 
 ## Build a resource
 

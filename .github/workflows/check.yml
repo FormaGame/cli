@@ -28,6 +28,17 @@ jobs:
           path: .sdk-producer
           persist-credentials: false
       - name: Check out approved 09I recipes
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: FormaGame/packs
+          ref: 125d7f6871134fb9144e59ee89c7c6c89efe4420
+          path: .packs-producer
+          persist-credentials: false
+          sparse-checkout: |
+            recipes
+            packages/forma.empty
+            fixtures/voting/experience/packages/voting
+            fixtures/voting/operator
       - name: Generate SDK distribution fixtures
         working-directory: .sdk-producer
         shell: python {0}
@@ -57,6 +68,7 @@ jobs:
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - run: cargo test --locked --all-targets --all-features
         env:
+          FORMA_PACKS: ${{ github.workspace }}/.packs-producer
           FORMA_SDK_FIXTURES: ${{ github.workspace }}/.sdk-producer/dist/framework/1.0.0
           FORMA_SDK_EXTRACTED: ${{ github.workspace }}/.sdk-producer/dist/extracted
       - run: cargo build --release --locked --bin forma
@@ -96,7 +108,7 @@ jobs:
             $cred = [pscredential]::new("$env:COMPUTERNAME\$user", $secret)
             $sdkPath = "$pwd\.sdk-producer\dist\extracted"
             $proc = Start-Process -FilePath $suite.executable `
-              -ArgumentList "--required `"$sdkPath`" --diag `"$stageLog`" --workspace `"$workDir`"" `
+              -ArgumentList "--required `"$sdkPath`" --packs `"$pwd\.packs-producer`" --diag `"$stageLog`" --workspace `"$workDir`"" `
               -Credential $cred -LoadUserProfile -WorkingDirectory $pwd `
               -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog `
               -Wait -PassThru
@@ -174,6 +186,8 @@ jobs:
           shutil.copytree(".sdk-producer/dist/extracted", kit / "sdk/1.0.0")
           shutil.copytree(".sdk-producer/dist/framework/1.0.0", kit / "sdk-assets/1.0.0")
 
+          for rel in ("recipes", "packages/forma.empty", "fixtures/voting/experience/packages/voting", "fixtures/voting/operator"):
+              shutil.copytree(pathlib.Path(".packs-producer") / rel, kit / "packs" / rel)
           extracted_files = sorted(
               p.relative_to(kit / "sdk/1.0.0").as_posix()
               for p in (kit / "sdk/1.0.0").rglob("*")
@@ -192,6 +206,7 @@ jobs:
           - forma.exe            Forma CLI 1.0.0 (Windows x64)
           - sdk/1.0.0/           118 verified Forma SDK 1.0.0 files (auto-discovered beside forma.exe)
           - sdk-assets/1.0.0/    Pinned SDK 1.0.0 distribution assets and fixture signature
+          - packs/               Pinned 09I local recipe inputs for server create
           - Test-Server.ps1      Private server smoke test (requires a separate approved build)
           - server.md            Profile, artifact and protocol instructions
           - provenance.json      Machine-readable CLI, SDK, and reviewed client provenance
@@ -279,6 +294,7 @@ jobs:
                   "extracted_file_count": len(extracted_files),
                   "assets": asset_hashes,
               },
+              "packs_commit": "125d7f6871134fb9144e59ee89c7c6c89efe4420",
               "reviewed_clients": {
                   "repository": "FormaGame/forma",
                   "builds": [],

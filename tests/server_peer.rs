@@ -3,6 +3,18 @@
 fn main() {}
 #[cfg(unix)]
 fn main() -> anyhow::Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("--store") {
+        let data = std::path::PathBuf::from(std::env::args_os().nth(4).unwrap());
+        let lock = std::fs::File::create(data.join("manager.lock"))?;
+        lock.try_lock()?;
+        for _ in 0..300 {
+            if data.join("stop").exists() {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        anyhow::bail!("test Manager timed out")
+    }
     if std::env::args()
         .nth(1)
         .is_some_and(|arg| arg.starts_with("-FormaProfile="))
@@ -34,6 +46,39 @@ mod component {
     }
     pub fn peer() -> Result<()> {
         let profile = env::current_dir()?;
+        if let Some(mode) = env::args().nth(3) {
+            ensure!(
+                env::args().count() == 4
+                    && env::args().nth(1) == Some(format!("-FormaProfile={}", profile.display()))
+                    && env::args().nth(2).as_deref() == Some("-unattended")
+            );
+            ensure!(env::var_os("FAKE_SECRET").is_none());
+            let lease = fs::File::create("runtime/lease")?;
+            lease.try_lock()?;
+            let ledger = Path::new("data/moderation.json");
+            let records = match mode.as_str() {
+                "-FormaImportBans" => {
+                    let old: Value = serde_json::from_slice(&fs::read(ledger)?)?;
+                    ensure!(old["records"][0]["by"] == "operator");
+                    fs::copy(ledger, ledger.with_file_name("moderation.json.before-1000"))?;
+                    let mut records = old["records"].clone();
+                    records[0]["by"] = json!("operator:local");
+                    records
+                }
+                "-FormaImportBans=none" => {
+                    ensure!(!ledger.exists());
+                    json!([])
+                }
+                _ => anyhow::bail!("unexpected migration switch"),
+            };
+            fs::write(
+                ledger,
+                serde_json::to_vec(
+                    &json!({"version":1,"profile":profile.file_name().unwrap().to_str().unwrap(),"records":records,"generation":records.as_array().unwrap().len()}),
+                )?,
+            )?;
+            return Ok(());
+        }
         ensure!(
             env::args().skip(1).collect::<Vec<_>>()
                 == [
@@ -323,6 +368,140 @@ mod component {
             true,
         )?;
         ensure!(run(&["install"], true)?["manifestSha256"] == pin);
+        // A separate installer store, the real approved packs and an
+        // independently signed test runtime. No Manager binary is launched.
+        if let Some(packs) = env::var_os("FORMA_PACKS") {
+            let combined = root.join("combined");
+            let manager = combined.join("manager");
+            fs::create_dir_all(&manager)?;
+            fs::set_permissions(&combined, fs::Permissions::from_mode(0o700))?;
+            fs::create_dir(combined.join("server"))?;
+            fs::set_permissions(combined.join("server"), fs::Permissions::from_mode(0o700))?;
+            for file in ["artifact.json", "artifact.sig", "server.zip"] {
+                fs::copy(bundle.join(file), combined.join("server").join(file))?;
+            }
+            for rel in [
+                "recipes",
+                "packages/forma.empty",
+                "fixtures/voting/operator",
+                "fixtures/voting/experience/packages/voting",
+            ] {
+                let path = Path::new(&packs).join(rel);
+                for item in walkdir::WalkDir::new(&path) {
+                    let item = item?;
+                    let target = combined
+                        .join("packs")
+                        .join(rel)
+                        .join(item.path().strip_prefix(&path)?);
+                    if item.file_type().is_dir() {
+                        fs::create_dir_all(target)?;
+                    } else {
+                        fs::copy(item.path(), target)?;
+                    }
+                }
+            }
+            let program = manager.join("forma-manager");
+            fs::copy(env::current_exe()?, &program)?;
+            let mut receipt = json!({"channel":"engineering","kind":"manager","framework":"1.0.0","fingerprint":FP,"management":1,"buildId":"manager.test","sha256":sha(&fs::read(&program)?),"platform":doc["platform"],"architecture":doc["architecture"]});
+            let raw = serde_json::to_vec(&receipt)?;
+            fs::write(manager.join("manifest.json"), &raw)?;
+            receipt["manifestSha256"] = json!(sha(&raw));
+            let mut server = receipt.clone();
+            server["kind"] = json!("server");
+            server["sha256"] = json!(sha(&bytes));
+            server["manifestSha256"] = json!(next);
+            server["buildId"] = doc["buildId"].clone();
+            let inventory = serde_json::to_vec(
+                &json!({"schema":1,"components":[server,receipt],"generation":1,"profiles":{}}),
+            )?;
+            fs::write(combined.join("inventory.json"), &inventory)?;
+            let home = root.join("bundle-store");
+            fs::create_dir(&home)?;
+            let other = |args: &[&str], success: bool| -> Result<()> {
+                let o = cli(&home, &home, args).output()?;
+                ensure!(
+                    o.status.success() == success,
+                    "{args:?} {} {}",
+                    String::from_utf8_lossy(&o.stdout),
+                    String::from_utf8_lossy(&o.stderr)
+                );
+                Ok(())
+            };
+            let bundle_args = [
+                "bundle",
+                "../combined",
+                "--public-key",
+                &STANDARD.encode(public),
+                "--inventory-sha256",
+                &sha(&inventory),
+            ];
+            other(&bundle_args, true)?;
+            other(&["create", "my-server"], true)?;
+            other(&["create", "voting", "--recipe", "forma.voting"], true)?;
+            other(&["doctor", "--profile", "voting"], true)?;
+            other(&["create", "voting"], false)?;
+            other(&["remove-unused", &next], false)?;
+            let base = home.join("store/framework-1");
+            let embedded = forma::server::Manager::at(base.join("servers"))?;
+            let data = base.join("manager");
+            fs::create_dir(&data)?;
+            fs::set_permissions(&data, fs::Permissions::from_mode(0o700))?;
+            let foreign = fs::File::create(data.join("manager.lock"))?;
+            foreign.try_lock()?;
+            ensure!(embedded.ensure_manager().is_err());
+            drop(foreign);
+            embedded.ensure_manager()?;
+            embedded.ensure_manager()?;
+            fs::write(data.join("stop"), "")?;
+            let lock = fs::File::open(data.join("manager.lock"))?;
+            lock.lock_shared()?;
+            drop(lock);
+            fs::remove_file(&program)?;
+            fs::write(&program, b"tampered")?;
+            other(&["doctor"], false)?;
+            other(&bundle_args, false)?;
+            let m = forma::server::Manager::at(store.clone())?;
+            let installed = m.install(
+                Some(&forma::server::Source {
+                    directory: bundle.clone(),
+                    key: STANDARD.encode(public),
+                    digest: next.clone(),
+                }),
+                false,
+            )?;
+            ensure!(installed.digest == next && m.installations()?.len() == 2);
+            m.activate_installed(&pin)?;
+            let usage = fs::File::create(store.join("in-use.guard"))?;
+            usage.try_lock_shared()?;
+            ensure!(m.remove_unused(&next).is_err());
+            drop(usage);
+            let extra = store
+                .join("installs")
+                .join(format!("1.0.0-{next}"))
+                .join("unexpected");
+            fs::write(&extra, "keep")?;
+            ensure!(m.remove_unused(&next).is_err() && extra.exists());
+            fs::remove_file(extra)?;
+            m.remove_unused(&next)?;
+            ensure!(m.installations()?.len() == 1);
+        }
+        run(&["new", "old"], true)?;
+        let ledger = root.join("old/data/moderation.json");
+        run(&["import-bans", "old"], false)?;
+        let legacy = serde_json::to_vec(
+            &json!({"version":1,"records":[{"action":"ban","atMs":1000,"by":"operator","id":"9".repeat(32),"player":"8f83940f-458b-fc4e-9349-44a0fbe2c2ae","reason":"conduct","untilMs":0}]}),
+        )?;
+        fs::write(&ledger, &legacy)?;
+        run(&["import-bans", "old", "--none"], false)?;
+        let held = fs::File::create(root.join("old/runtime/lease"))?;
+        held.try_lock()?;
+        run(&["import-bans", "old"], false)?;
+        drop(held);
+        run(&["import-bans", "old"], true)?;
+        ensure!(fs::read(ledger.with_file_name("moderation.json.before-1000"))? == legacy);
+        run(&["import-bans", "old"], false)?;
+        run(&["new", "unused"], true)?;
+        run(&["import-bans", "unused", "--none"], true)?;
         let address = UdpSocket::bind("127.0.0.1:0")?;
         let port = address.local_addr()?.port().to_string();
         run(&["new", "local", "--port", &port], true)?;

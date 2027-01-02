@@ -3,6 +3,7 @@ pub mod cli;
 mod control;
 mod coordination;
 pub mod deployment;
+pub mod provisioning;
 pub use coordination::Failure;
 use coordination::{Budget, control_lock};
 mod install;

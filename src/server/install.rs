@@ -21,7 +21,7 @@ pub struct Installation {
 pub(super) struct Metadata {
     raw: Vec<u8>,
     sig: Vec<u8>,
-    doc: Value,
+    pub(super) doc: Value,
 }
 impl Source {
     pub(super) fn verified(&self) -> Result<Metadata> {
@@ -128,7 +128,7 @@ fn compatible(d: &Value) -> Result<()> {
 fn rows(d: &Value) -> &[Value] {
     d["requiredFiles"].as_array().unwrap()
 }
-fn native(path: &Path) -> Result<()> {
+pub(super) fn native(path: &Path) -> Result<()> {
     let mut f = File::open(path)?;
     let mut header = [0u8; 64];
     f.read_exact(&mut header)
@@ -338,7 +338,7 @@ impl ImageStamp {
 }
 
 impl Manager {
-    fn location(&self, id: &str) -> Result<PathBuf> {
+    pub(super) fn location(&self, id: &str) -> Result<PathBuf> {
         schema::check(
             &schema::ARTIFACT["properties"]["sha256"],
             &json!(id),
