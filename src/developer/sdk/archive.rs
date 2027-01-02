@@ -6,7 +6,7 @@ use anyhow::{Context, Result, ensure};
 use std::collections::BTreeMap;
 
 pub type Files = BTreeMap<String, Vec<u8>>;
-pub const NAMES: [&str; 81] = [
+pub const NAMES: [&str; 118] = [
     "README.md",
     "VERSION",
     "compatibility/fingerprint.sha256",
@@ -31,15 +31,39 @@ pub const NAMES: [&str; 81] = [
     "fixtures/property-values.json",
     "fixtures/reconciliation.json",
     "fixtures/scenarios.json",
+    "fixtures/server/admission.json",
     "fixtures/server/artifact.json",
     "fixtures/server/artifact.sig",
     "fixtures/server/client.forma.b64",
     "fixtures/server/content.json",
     "fixtures/server/content.sig",
     "fixtures/server/control.json",
+    "fixtures/server/deployment/chat.json",
+    "fixtures/server/deployment/clothing.json",
+    "fixtures/server/deployment/environment.json",
+    "fixtures/server/deployment/existing.json",
+    "fixtures/server/deployment/greybox.json",
+    "fixtures/server/deployment/inventory.json",
+    "fixtures/server/deployment/localDevelopment.json",
+    "fixtures/server/deployment/multiple.json",
+    "fixtures/server/deployment/plan.json",
+    "fixtures/server/deployment/progress.json",
+    "fixtures/server/deployment/recipe.json",
+    "fixtures/server/deployment/rejected.json",
+    "fixtures/server/deployment/remote.json",
+    "fixtures/server/deployment/remote.sig",
+    "fixtures/server/deployment/result.json",
+    "fixtures/server/deployment/settings.json",
+    "fixtures/server/deployment/transaction.json",
+    "fixtures/server/deployment/voting.lock",
     "fixtures/server/greybox/server.toml",
+    "fixtures/server/invalid-identity.toml",
     "fixtures/server/invalid.json",
     "fixtures/server/maintenance.json",
+    "fixtures/server/moderation.json",
+    "fixtures/server/providers.json",
+    "fixtures/server/publisher.json",
+    "fixtures/server/publisher.sig",
     "fixtures/server/server.zip.b64",
     "fixtures/server/two-player/experience/experience.toml",
     "fixtures/server/two-player/experience/forma.lock",
@@ -58,6 +82,7 @@ pub const NAMES: [&str; 81] = [
     "fixtures/server/two-player/operator/security.json",
     "fixtures/server/two-player/operator/selection.json",
     "fixtures/server/two-player/server.toml",
+    "fixtures/server/verified/server.toml",
     "handoffs/claude-code.md",
     "handoffs/cli-integration.md",
     "handoffs/foundation.md",
@@ -79,9 +104,21 @@ pub const NAMES: [&str; 81] = [
     "schemas/server/content.schema.json",
     "schemas/server/control.schema.json",
     "schemas/server/discovery.schema.json",
+    "schemas/server/inventory.schema.json",
+    "schemas/server/localDevelopment.schema.json",
+    "schemas/server/moderation.schema.json",
     "schemas/server/network.schema.json",
+    "schemas/server/plan.schema.json",
+    "schemas/server/progress.schema.json",
+    "schemas/server/providers.schema.json",
+    "schemas/server/publisher.schema.json",
+    "schemas/server/recipe.schema.json",
+    "schemas/server/result.schema.json",
     "schemas/server/server.schema.json",
+    "schemas/server/settings.schema.json",
+    "specs/admission.md",
     "specs/api.md",
+    "specs/deployment.md",
     "specs/migration.md",
     "specs/runtime.md",
     "specs/server.md",
@@ -157,8 +194,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
-// SDK 08BD-lock.json publicDescriptors and contractSources, keyed by normalized name.
-const PUBLIC: [(&str, &str, &str); 21] = [
+// SDK 09D-lock.json publicDescriptors and contractSources, keyed by normalized name.
+const PUBLIC: [(&str, &str, &str); 31] = [
     ("api", "schemas/api.json", "contract/v1/generated/api.json"),
     (
         "bindings",
@@ -246,14 +283,64 @@ const PUBLIC: [(&str, &str, &str); 21] = [
         "schemas/server/discovery.schema.json",
     ),
     (
+        "server.inventory",
+        "schemas/server/inventory.schema.json",
+        "schemas/server/inventory.schema.json",
+    ),
+    (
+        "server.localDevelopment",
+        "schemas/server/localDevelopment.schema.json",
+        "schemas/server/localDevelopment.schema.json",
+    ),
+    (
+        "server.moderation",
+        "schemas/server/moderation.schema.json",
+        "schemas/server/moderation.schema.json",
+    ),
+    (
         "server.network",
         "schemas/server/network.schema.json",
         "schemas/server/network.schema.json",
     ),
     (
+        "server.plan",
+        "schemas/server/plan.schema.json",
+        "schemas/server/plan.schema.json",
+    ),
+    (
+        "server.progress",
+        "schemas/server/progress.schema.json",
+        "schemas/server/progress.schema.json",
+    ),
+    (
+        "server.providers",
+        "schemas/server/providers.schema.json",
+        "schemas/server/providers.schema.json",
+    ),
+    (
+        "server.publisher",
+        "schemas/server/publisher.schema.json",
+        "schemas/server/publisher.schema.json",
+    ),
+    (
+        "server.recipe",
+        "schemas/server/recipe.schema.json",
+        "schemas/server/recipe.schema.json",
+    ),
+    (
+        "server.result",
+        "schemas/server/result.schema.json",
+        "schemas/server/result.schema.json",
+    ),
+    (
         "server.server",
         "schemas/server/server.schema.json",
         "schemas/server/server.schema.json",
+    ),
+    (
+        "server.settings",
+        "schemas/server/settings.schema.json",
+        "schemas/server/settings.schema.json",
     ),
     (
         "serverRules",
@@ -311,7 +398,7 @@ pub fn verify_contract(read: impl Fn(&str) -> Result<Vec<u8>>, source: bool) -> 
             == serde_json::json!({
                 "framework":manifest::VERSION,"fingerprint":hash,"management":1,"profile":1,
                 "network":1,"artifact":1,"content":1,"manifest":1,"lock":1,
-                "schemas":["access","artifact","content","control","discovery","network","server"],
+                "schemas":["access", "artifact", "content", "control", "discovery", "inventory", "localDevelopment", "moderation", "network", "plan", "progress", "providers", "publisher", "recipe", "result", "server", "settings"],
                 "runtimeEvidenceRequired":true
             }),
         "Framework server compatibility metadata mismatch"
@@ -334,7 +421,7 @@ pub fn file(root: &Path, n: &str) -> Result<Vec<u8>> {
     crate::signing::read(&path, 4 << 20)
 }
 pub fn verify_tree(root: &Path) -> Result<()> {
-    // SHA256(concat(raw SHA256 of each sorted 08BD ZIP payload)). This
+    // SHA256(concat(raw SHA256 of each sorted 09D ZIP payload)). This
     // independent pin covers even the files outside the contract fingerprint.
     for entry in walkdir::WalkDir::new(root).follow_root_links(false) {
         let entry = entry?;
@@ -363,8 +450,8 @@ pub fn verify_tree(root: &Path) -> Result<()> {
     }
     ensure!(
         format!("{:x}", h.finalize())
-            == "f2c79a8d85b51061840710942e6efca120ab3f24a61b49ddc219dcb7c1da4076",
-        "SDK contents differ from the reviewed 08BD archive"
+            == "99360ba3ecc064ec7ab98f322d4e2bc76a62b83accdc218a4703468dcba9b8e7",
+        "SDK contents differ from the reviewed 09D archive"
     );
     Ok(())
 }

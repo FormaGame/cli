@@ -108,8 +108,9 @@ fn start(path: Option<PathBuf>) -> Result<Option<Peer>> {
     #[cfg(windows)]
     {
         let (lock, resources) = development::snapshot()?;
+        println!("Launching the verified standalone client. Waiting for a private connection…");
         let mut peer = session::launch(&client.exe, client.ipc, client.extra)?;
-        peer.start(&lock, resources)?;
+        peer.start(&lock, resources).map_err(|err| if err.is::<session::Finished>() {err} else {err.context("No verified experience readiness. If Forma opened standalone, check Developer Mode, project authorization and the registered 09D build. Run forma doctor")})?;
         Ok(Some(peer))
     }
     #[cfg(not(windows))]
@@ -129,11 +130,22 @@ pub fn run(once: bool, client: Option<PathBuf>, offline: bool, watch_only: bool)
     }
 }
 fn watch(once: bool, client: Option<PathBuf>, offline: bool, watch_only: bool) -> Result<()> {
+    ensure!(
+        !sdk::store::safe(Path::new("package.toml"))?,
+        "Select one experience root, not a package or mixed project"
+    );
+    let file = crate::local::experience_file()?.ok_or_else(|| {
+        anyhow::anyhow!(
+            "Missing experience manifest. Enter the project directory or pass --experience <root>"
+        )
+    })?;
+    sdk::store::safe(Path::new(file))?;
+    sdk::store::safe(Path::new("forma.lock"))?;
     development::validate_manifest()?;
     let _guard = guard()?;
     ctrlc::set_handler(|| STOP.store(true, Ordering::Relaxed))?;
     let sdk = if watch_only || (once && client.is_none()) {
-        sdk::current()?
+        sdk::local_sdk()?
     } else {
         Some(sdk::required(offline)?)
     };
@@ -142,7 +154,7 @@ fn watch(once: bool, client: Option<PathBuf>, offline: bool, watch_only: bool) -
         crate::local::apply(
             None,
             crate::local::Options {
-                offline: true,
+                offline: offline || watch_only,
                 locked: Path::new("forma.lock").try_exists()?,
                 ..Default::default()
             },

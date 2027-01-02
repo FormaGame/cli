@@ -22,6 +22,12 @@ impl Action {
 }
 #[derive(Clone)]
 pub enum Operation {
+    /// Opt into admission.1 for one authorized transaction. Supply the exact
+    /// generation and target from the same instance. No mutation is retried.
+    Admission {
+        method: String,
+        body: Value,
+    },
     Health,
     Stats,
     Players,
@@ -188,6 +194,136 @@ impl Session {
         }
     }
 }
+fn admission_method(method: &str) -> bool {
+    matches!(
+        method,
+        "admission.capabilities"
+            | "admission.status"
+            | "admission.players"
+            | "admission.queue"
+            | "admission.remove"
+            | "admission.maintenance"
+            | "admission.reserved"
+            | "bans.list"
+            | "bans.add"
+            | "bans.remove"
+            | "whitelist.list"
+            | "whitelist.add"
+            | "whitelist.remove"
+            | "priority.list"
+            | "priority.add"
+            | "priority.remove"
+    )
+}
+fn admission_reply(method: &str, request: &Value, b: &Value, methods: &[Value]) -> Result<()> {
+    use std::collections::BTreeSet;
+    let n = |key: &str| b[key].as_u64().unwrap();
+    match method {
+        "admission.capabilities" => {
+            let expected: BTreeSet<_> = methods
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|s| admission_method(s))
+                .collect();
+            ensure!(
+                expected
+                    == b["methods"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect(),
+                "negotiated method set changed"
+            );
+        }
+        "admission.status" => {
+            ensure!(
+                n("connected") + n("held") + n("entering") + n("free") == n("capacity")
+                    && n("reserved") <= n("capacity"),
+                "inconsistent capacity"
+            );
+            ensure!(
+                b["identity"] == "verified"
+                    || b["verificationAvailable"] == false && b["visibility"] != "public",
+                "inconsistent identity"
+            );
+            let (host, port) = b["address"]
+                .as_str()
+                .unwrap()
+                .split('#')
+                .next()
+                .unwrap()
+                .rsplit_once(':')
+                .context("missing port")?;
+            ensure!(port.parse::<u16>()? > 0, "invalid port");
+            if host.contains(':') {
+                host.strip_prefix('[')
+                    .and_then(|v| v.strip_suffix(']'))
+                    .context("expected IPv6 brackets")?
+                    .parse::<std::net::Ipv6Addr>()?;
+            } else {
+                ensure!(super::valid_host(host), "invalid address");
+            }
+        }
+        _ if request.get("offset").is_some() => {
+            let offset = request["offset"].as_u64().unwrap();
+            let rows = ["players", "tickets", "records"]
+                .iter()
+                .find_map(|k| b[*k].as_array())
+                .context("missing page")?;
+            ensure!(
+                request["generation"] == b["generation"]
+                    && n("total")
+                        .checked_sub(offset)
+                        .is_some_and(|left| left.min(32) == rows.len() as u64),
+                "inconsistent admission page"
+            );
+            for key in ["player", "connection", "ticket", "id"] {
+                let mut seen = BTreeSet::new();
+                for value in rows.iter().filter_map(|r| r.get(key)) {
+                    ensure!(
+                        seen.insert(value.as_str().unwrap()),
+                        "duplicate admission target"
+                    );
+                }
+            }
+            let mut previous = None;
+            for (idx, row) in rows.iter().enumerate() {
+                if method == "admission.queue" {
+                    ensure!(
+                        row["position"] == offset + idx as u64 + 1,
+                        "unexpected ticket position"
+                    );
+                    continue;
+                }
+                let key = if method == "bans.list" {
+                    ensure!(
+                        row["action"] == "ban"
+                            && (row["untilMs"] == 0
+                                || row["untilMs"].as_u64() > row["atMs"].as_u64()),
+                        "invalid ban"
+                    );
+                    &row["id"]
+                } else {
+                    row.get("player").unwrap_or(row)
+                };
+                let current = key.as_str().context("invalid page key")?;
+                ensure!(
+                    previous.is_none_or(|prev| prev < current),
+                    "unordered admission results"
+                );
+                previous = Some(current);
+            }
+        }
+        _ => ensure!(
+            n("generation")
+                == request["generation"].as_u64().unwrap() + u64::from(b["changed"] == true),
+            "invalid mutation generation"
+        ),
+    }
+    Ok(())
+}
+
 pub fn exchange(
     stream: Box<dyn Stream>,
     instance: String,
@@ -201,11 +337,33 @@ pub fn exchange(
         methods: vec![],
         deadline,
     };
-    s.call(
-        "hello",
-        json!({"versions":[1],"framework":VERSION,"fingerprint":FINGERPRINT}),
-    )?;
+    let mut hello = json!({"versions":[1],"framework":VERSION,"fingerprint":FINGERPRINT});
+    if matches!(op, Operation::Admission { .. }) {
+        hello["extensions"] = json!(["admission.1"]);
+    }
+    s.call("hello", hello)?;
     match op {
+        Operation::Admission { method, body } => {
+            if !admission_method(&method)
+                || !["admission.capabilities", &method]
+                    .iter()
+                    .all(|m| s.methods.iter().any(|v| v == *m))
+            {
+                return Err(Rejection {
+                    method: "admission.capabilities".into(),
+                    code: "unsupported".into(),
+                }
+                .into());
+            }
+            ensure!(
+                body.get("reason")
+                    .is_none_or(|r| r.as_str().is_some_and(|v| !v.trim().is_empty())),
+                "empty reason"
+            );
+            let result = s.call(&method, body.clone())?;
+            admission_reply(&method, &body, &result, &s.methods)?;
+            Ok(result)
+        }
         Operation::Health => s.call("health", json!({})),
         Operation::Stats => s.call("stats", json!({})),
         Operation::Players => s.call("players.list", json!({})),

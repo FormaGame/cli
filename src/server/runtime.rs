@@ -313,6 +313,37 @@ impl Manager {
         }
     }
 
+    /// Bind admission pages and mutations to the observed instance before
+    /// sending any bytes. Discovery/status return the local instance token.
+    pub fn admission(
+        &self,
+        p: &Profile,
+        instance: Option<&str>,
+        method: &str,
+        body: Value,
+        deadline: Instant,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<Value> {
+        ensure!(
+            instance.is_some() || matches!(method, "admission.capabilities" | "admission.status"),
+            "discover admission instance first"
+        );
+        self.dispatch(
+            p,
+            Operation::Admission {
+                method: method.into(),
+                body,
+            },
+            true,
+            Budget {
+                end: deadline,
+                cancel,
+            },
+            instance,
+            None,
+        )
+    }
+
     /// A new authenticated connection per operation. Never retries a mutation.
     pub fn request(&self, p: &Profile, op: Operation) -> Result<Value> {
         self.request_until(p, op, Instant::now() + Duration::from_secs(4000), &|| false)
@@ -504,7 +535,14 @@ impl Manager {
             ..budget
         }
         .check()?;
-        let log_page = matches!(op, Operation::Logs(_));
+        if matches!(op, Operation::Admission { .. }) {
+            ensure!(
+                expected.is_some()
+                    || matches!(&op,Operation::Admission{method,..} if matches!(method.as_str(),"admission.capabilities"|"admission.status")),
+                "bind a current instance with Manager::admission"
+            );
+        }
+        let log_page = matches!(op, Operation::Logs(_) | Operation::Admission { .. });
         let mutation = matches!(
             op,
             Operation::Manage(..) | Operation::Refresh | Operation::Kick(..)

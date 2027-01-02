@@ -2,6 +2,7 @@
 pub mod cli;
 mod control;
 mod coordination;
+pub mod deployment;
 pub use coordination::Failure;
 use coordination::{Budget, control_lock};
 mod install;
@@ -26,6 +27,17 @@ use std::{
     time::{Duration, Instant},
 };
 
+fn valid_host(s: &str) -> bool {
+    s.len() <= 253
+        && s.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
 fn dir(path: &Path) -> Result<()> {
     if !store::safe(path)? {
         #[cfg(unix)]
@@ -103,7 +115,7 @@ fn hash_stream(input: &mut File) -> Result<String> {
     std::io::copy(input, &mut hash)?;
     Ok(format!("{:x}", hash.finalize()))
 }
-fn storage(path: &Path) -> Result<u64> {
+pub(crate) fn storage(path: &Path) -> Result<u64> {
     let path = path.canonicalize()?;
     let disks = sysinfo::Disks::new_with_refreshed_list();
     let d = disks

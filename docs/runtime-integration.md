@@ -4,6 +4,10 @@
 
 The CLI stores trusted standalone client registrations in `framework-1/clients.json` inside the Forma data directory (`%LOCALAPPDATA%\Forma` on Windows, `~/Library/Application Support/Forma` on macOS, `$XDG_DATA_HOME/forma` or `~/.local/share/forma` on Linux, or an explicit absolute `FORMA_DATA_DIR` outside any project).
 
+If there are no registrations, the CLI can discover one engineering client provisioned by a trusted installer under `framework-1/installer/`. This CLI layout uses the SDK inventory schema for `inventory.json`, a fixed packaged game directory `client/` and a receipt `client.json`. The client component must bind the matching platform, architecture, Framework, build ID, executable SHA-256 and receipt SHA-256. The installer must authenticate this metadata independently before writing it to the private application directory. The inventory carries no executable paths. No public installer is assumed.
+
+Use the ordinary registration commands below for other packaged layouts. Explicit registrations take priority, including stale entries. Resolve ambiguity with `forma client use <id>`. A project cannot choose its own executable. A trusted build still requires native Developer Mode, local authorization and a successful protocol handshake.
+
 Pending a production installer, authorized developers can register locally packaged Forma builds directly with `forma client` without hand-editing `clients.json`. The stored schema (`schema: 1`) remains compatible with future automatic installer registration.
 
 | Command | Purpose |
@@ -17,7 +21,7 @@ Pending a production installer, authorized developers can register locally packa
 ### Provenance and trust rules
 
 - **Never trust an experience:** neither the client executable nor any receipt may reside inside a Forma experience or package directory. Symlinks and Windows reparse points inside the packaged layout are rejected.
-- **Never assume compatibility by filename:** `forma client register <path>` validates the approved Unreal packaged layout (`Forma/Binaries/Win64/Forma-Win64-Shipping.exe` or `Forma/Binaries/Win64/Forma.exe` on Windows), native executable header, host platform, standalone role, contract `1.0.0`, SDK fingerprint `988ffbcdd1e26da08e65daed478978c9e800847100c18da7ac03aed13e4504ac`, and executable SHA-256.
+- **Never assume compatibility by filename:** `forma client register <path>` validates the approved Unreal packaged layout (`Forma/Binaries/Win64/Forma-Win64-Shipping.exe` or `Forma/Binaries/Win64/Forma.exe` on Windows), native executable header, host platform, standalone role, contract `1.0.0`, SDK fingerprint `9e61eba9e25d79c743fd0e36f8ee3e64a504a254502be7f50c47404893e93bb5`, and executable SHA-256.
 - **Native builds** require an independent receipt. The previous built-in client digests were for a different SDK fingerprint.
 - **Independently verified engineering receipts:** for a local build, supply `--receipt <file> --receipt-sha256 <64-hex>` where the digest comes from an independent build record. Supported receipt formats are `FormaGame/forma/Docs/RuntimeInventory.json` and schema-1 client receipts:
 
@@ -25,7 +29,7 @@ Pending a production installer, authorized developers can register locally packa
 {
   "schema": 1,
   "contract": "1.0.0",
-  "fingerprint": "988ffbcdd1e26da08e65daed478978c9e800847100c18da7ac03aed13e4504ac",
+  "fingerprint": "9e61eba9e25d79c743fd0e36f8ee3e64a504a254502be7f50c47404893e93bb5",
   "role": "standalone",
   "platform": "windows",
   "build": "shipping",
@@ -51,7 +55,7 @@ Explicit `--client <id-or-path>`, saved `forma config set client`, `FORMA_CLIENT
 
 ## Rebuilt clients and shutdown
 
-Use the matching engineering receipt and its independently reviewed SHA-256 for each 08BD-compatible rebuild. Never reuse the prior digest for a new executable. Register the same path again to retain its ID or use an explicit ID when replacing a moved installation.
+Use the matching engineering receipt and its independently reviewed SHA-256 for each 09D-compatible rebuild. Never reuse the prior digest for a new executable. Register the same path again to retain its ID or use an explicit ID when replacing a moved installation.
 
 ```powershell
 forma client register "C:\Forma\Windows" --receipt "C:\Evidence\client-shipping.json" --receipt-sha256 $ReviewedDigest

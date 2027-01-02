@@ -274,7 +274,7 @@ try {
     $listing = Invoke-FormaServer @('list')
     foreach ($name in 'northern-lights','two-player') {
         $validation = Invoke-FormaServer @('validate','--profile',$name)
-        if (!$validation.valid -or $validation.fingerprint -ne '988ffbcdd1e26da08e65daed478978c9e800847100c18da7ac03aed13e4504ac') { throw 'Wrong SDK or profile' }
+        if (!$validation.valid -or $validation.fingerprint -ne '9e61eba9e25d79c743fd0e36f8ee3e64a504a254502be7f50c47404893e93bb5') { throw 'Wrong SDK or profile' }
         if ($listing.profiles -notcontains $name) { throw 'Profile not registered' }
         $initial = Invoke-FormaServer @('status','--profile',$name)
         if ($initial.supervisor -ne 'inactive') { throw 'Profile already active' }

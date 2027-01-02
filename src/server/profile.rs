@@ -1,6 +1,6 @@
 use super::*;
 #[path = "settings.rs"]
-mod settings;
+pub(super) mod settings;
 use crate::{
     archive::Project,
     cache::digest,
@@ -171,9 +171,12 @@ impl Profile {
         Ok(Self { root, name })
     }
     pub fn validate(&self) -> Result<Validated> {
-        self.validate_inner().context(Failure::InvalidProfile)
+        self.validate_inner(true).context(Failure::InvalidProfile)
     }
-    fn validate_inner(&self) -> Result<Validated> {
+    pub(super) fn read_only(&self) -> Result<Validated> {
+        self.validate_inner(false).context(Failure::InvalidProfile)
+    }
+    fn validate_inner(&self, probe: bool) -> Result<Validated> {
         ensure!(
             !store::safe(&self.root.join("server.json"))?,
             "legacy server.json conflicts with server.toml. Move it aside after manual migration"
@@ -198,10 +201,12 @@ impl Profile {
                 platform::private(&path).with_context(|| format!("protect {n} directory"))?;
             }
         }
-        for n in ["data", "runtime", "logs", "cache", "backups"] {
-            let path = self.root.join(n);
-            tempfile::NamedTempFile::new_in(if path.exists() { &path } else { &self.root })
-                .with_context(|| format!("grant the operator write access to {n}"))?;
+        if probe {
+            for n in ["data", "runtime", "logs", "cache", "backups"] {
+                let path = self.root.join(n);
+                tempfile::NamedTempFile::new_in(if path.exists() { &path } else { &self.root })
+                    .with_context(|| format!("grant the operator write access to {n}"))?;
+            }
         }
         let config = self.root.join("server.toml");
         protected(&config).context("protect server.toml")?;
@@ -236,6 +241,10 @@ impl Profile {
             "server.toml.map needs an approved cooked digest. Use /Game/Maps/Greybox"
         );
         let a = &doc["admission"];
+        ensure!(
+            doc["identity"]["mode"] == "verified" || a["graceSeconds"].as_u64().unwrap_or(0) == 0,
+            "reconnect grace requires verified identity"
+        );
         let priority = a["priority"].as_array().unwrap();
         let whitelist = a["whitelist"].as_array().unwrap();
         ensure!(
@@ -270,7 +279,12 @@ impl Profile {
             graph_info = graph(&base, &bytes, roots)?;
             order = graph_info.order.clone();
         }
-        settings::validate(&self.root.join("operator"), &doc["operator"], &graph_info)?;
+        settings::validate(
+            &self.root.join("operator"),
+            &doc["operator"],
+            &graph_info,
+            a["priorityResource"].as_str(),
+        )?;
         let data_dir = self.root.join("data");
         let need = if doc["storage"]["mode"] == "persistent" {
             doc["storage"]["quotaMiB"].as_u64().unwrap() << 20
@@ -514,7 +528,7 @@ fn graph(base: &Path, bytes: &[u8], roots: &[Value]) -> Result<Graph> {
         providers,
     })
 }
-static KNOWN: std::sync::LazyLock<BTreeSet<String>> = std::sync::LazyLock::new(|| {
+pub(super) static KNOWN: std::sync::LazyLock<BTreeSet<String>> = std::sync::LazyLock::new(|| {
     serde_json::from_str(include_str!("contract/capabilities.json")).unwrap()
 });
 fn policy(key: &str, v: &Value, caps: &Caps) -> Result<()> {

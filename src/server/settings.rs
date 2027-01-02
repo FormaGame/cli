@@ -5,7 +5,12 @@ type Obj = Map<String, Value>;
 fn table(v: &Value) -> Result<&Obj> {
     v.as_object().context("expected JSON object")
 }
-pub(super) fn validate(root: &Path, pins: &Value, graph: &Graph) -> Result<()> {
+pub(super) fn validate(
+    root: &Path,
+    pins: &Value,
+    graph: &Graph,
+    scorer: Option<&str>,
+) -> Result<()> {
     let mut expected = BTreeMap::new();
     for name in ["network", "security", "access"] {
         if pins[name] != digest(&[]) {
@@ -15,7 +20,7 @@ pub(super) fn validate(root: &Path, pins: &Value, graph: &Graph) -> Result<()> {
     if let Some(files) = pins["files"].as_object() {
         expected.extend(files.iter().map(|(n, v)| (n.clone(), v)));
     }
-    if expected.is_empty() && !root.exists() {
+    if scorer.is_none() && expected.is_empty() && !root.exists() {
         return Ok(());
     }
     exact(root, expected.keys().map(String::as_str))
@@ -48,6 +53,26 @@ pub(super) fn validate(root: &Path, pins: &Value, graph: &Graph) -> Result<()> {
             policy(path.trim_end_matches(".json"), &doc, &graph.caps)?;
         }
         docs.insert(path, doc);
+    }
+    if let Some(id) = scorer {
+        let sec = docs
+            .get("security.json")
+            .context("priorityResource requires operator security")?;
+        let owner = &sec["resources"][id];
+        let scope = &owner["server"];
+        let granted = |v: &Value| {
+            v.as_array()
+                .is_some_and(|a| a.iter().any(|c| c == "connections.admit"))
+        };
+        ensure!(
+            graph
+                .caps
+                .get(id)
+                .is_some_and(|caps| caps.iter().any(|c| c == "connections.admit"))
+                && (granted(&owner["allow"]) || granted(&scope["allow"]))
+                && ![sec, owner, scope].iter().any(|v| granted(&v["deny"])),
+            "priorityResource requires effective connections.admit"
+        );
     }
     let mut layers: BTreeMap<&str, BTreeMap<&str, &Value>> = BTreeMap::new();
     for (path, doc) in &docs {
@@ -172,7 +197,7 @@ fn portable(v: &Value) -> Result<()> {
     ensure!(size(v, 1, &mut 0)? <= 65536, "configuration exceeds 64 KiB");
     Ok(())
 }
-fn value(r: &Value, v: &Value) -> Result<()> {
+pub(in crate::server) fn value(r: &Value, v: &Value) -> Result<()> {
     portable(v)?;
     ensure!(
         r["kind"] == kind(v) || (r["kind"] == "number" && kind(v) == "integer"),
@@ -217,7 +242,7 @@ fn visit(prefix: &str, node: &Value, rules: &Obj, server: bool, out: &mut Obj) -
     }
     Ok(())
 }
-fn snapshot(mut layers: BTreeMap<&str, &Value>) -> Result<()> {
+pub(in crate::server) fn snapshot(mut layers: BTreeMap<&str, &Value>) -> Result<()> {
     let schema = layers.remove("rules.json").context("missing rules.json")?;
     ensure!(
         table(schema)?.len() == 2 && schema["version"].as_u64().is_some_and(|n| n > 0),

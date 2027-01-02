@@ -322,7 +322,7 @@ mod win {
         let receipt_bytes = serde_json::to_vec_pretty(&json!({
             "schema": 1,
             "contract": "1.0.0",
-            "fingerprint": "988ffbcdd1e26da08e65daed478978c9e800847100c18da7ac03aed13e4504ac",
+            "fingerprint": "9e61eba9e25d79c743fd0e36f8ee3e64a504a254502be7f50c47404893e93bb5",
             "role": "standalone",
             "platform": "windows",
             "build": "development",

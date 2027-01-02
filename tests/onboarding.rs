@@ -52,6 +52,27 @@ fn portable_offline_onboarding() {
     run(&root, &root, &["new", "second", "--offline"]);
     assert!(first.wait().unwrap().success());
     let game = root.join("my-game");
+    run(&root, &game, &["build"]);
+    assert!(game.join("dist/demo.hello-1.0.0.forma").exists());
+    for name in ["minimal", "webui", "multiplayer", "greybox"] {
+        run(
+            &root,
+            &root,
+            &["new", name, "--template", name, "--offline"],
+        );
+        let project = root.join(name);
+        run(&root, &project, &["check"]);
+        run(&root, &project, &["install", "--frozen"]);
+        run(&root, &project, &["dev", "--once"]);
+        assert!(
+            !cli(&root, &root)
+                .args(["new", name, "--offline"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
     for name in [
         "experience.toml",
         "packages/hello/package.toml",
@@ -73,6 +94,29 @@ fn portable_offline_onboarding() {
     assert!(run(&root, &game, &["sdk", "info", "--json"]).contains("1.0.0"));
     assert!(run(&root, &game, &["doctor", "--json"]).contains("Developer session blocked"));
     run(&root, &game, &["dev", "--once", "--offline"]);
+    for _ in 0..2 {
+        let blocked = cli(&root, &game)
+            .args(["dev", "--offline"])
+            .output()
+            .unwrap();
+        assert!(!blocked.status.success());
+        assert!(String::from_utf8_lossy(&blocked.stderr).contains("client register"));
+    }
+    let manifest = game.join("experience.toml");
+    let original = fs::read(&manifest).unwrap();
+    fs::write(
+        &manifest,
+        "schema = 1\n[dependencies]\n\"demo.missing\" = \"=9.0.0\"",
+    )
+    .unwrap();
+    assert!(
+        !cli(&root, &game)
+            .args(["dev", "--once", "--offline"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(manifest, original).unwrap();
     let guard = fs::File::options()
         .write(true)
         .open(game.join(".forma/dev.guard"))
@@ -108,7 +152,45 @@ fn portable_offline_onboarding() {
     );
     assert_eq!(fs::read_to_string(edit).unwrap(), "custom");
 
-    fs::write(bundle.join("VERSION"), "broken").unwrap();
+    // The engineering copy survives kit removal. Corruption of the active
+    // installation must still fail both sdk info and doctor.
+    fs::rename(&bundle, root.join("unplugged")).unwrap();
+    run(&root, &root, &["new", "unplugged-game", "--offline"]);
+    if let Some(fixtures) = std::env::var_os("FORMA_SDK_FIXTURES") {
+        let assets = root.join("sdk-assets/1.0.0");
+        fs::create_dir_all(&assets).unwrap();
+        for entry in fs::read_dir(fixtures).unwrap() {
+            let f = entry.unwrap();
+            fs::copy(f.path(), assets.join(f.file_name())).unwrap();
+        }
+        let cold = root.join("cold");
+        let provision = || {
+            cli(&root, &root)
+                .env("FORMA_DATA_DIR", &cold)
+                .args(["new", "assets-only", "--offline"])
+                .output()
+                .unwrap()
+        };
+        let sig = assets.join("manifest.sig");
+        let bytes = fs::read(&sig).unwrap();
+        fs::write(&sig, b"broken").unwrap();
+        assert!(!provision().status.success());
+        assert!(!root.join("assets-only").exists());
+        fs::write(&sig, bytes).unwrap();
+        fs::create_dir_all(cold.join("framework-1/engineering/.provision-interrupted")).unwrap();
+        let done = provision();
+        assert!(
+            done.status.success(),
+            "{}",
+            String::from_utf8_lossy(&done.stderr)
+        );
+    }
+    let store = root.join("data/framework-1");
+    let config: serde_json::Value =
+        serde_json::from_slice(&fs::read(store.join("sdks.json")).unwrap()).unwrap();
+    let cached = Path::new(config["installations"]["1.0.0"].as_str().unwrap());
+    assert!(cached.starts_with(store.canonicalize().unwrap().join("engineering")));
+    fs::write(cached.join("VERSION"), "broken").unwrap();
     let out = cli(&root, &root)
         .args(["sdk", "info", "--json"])
         .output()
@@ -125,5 +207,15 @@ fn portable_offline_onboarding() {
             .unwrap()
             .status
             .success()
+    );
+    fs::rename(root.join("unplugged"), &bundle).unwrap();
+    run(&root, &root, &["sdk", "repair", "--offline"]);
+    run(&root, &root, &["new", "repaired", "--offline"]);
+    assert!(
+        fs::read_dir(store.join("engineering"))
+            .unwrap()
+            .flatten()
+            .any(|d| fs::read(d.path().join("previous/VERSION"))
+                .is_ok_and(|bytes| bytes == b"broken"))
     );
 }

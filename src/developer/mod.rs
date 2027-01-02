@@ -111,10 +111,22 @@ pub fn run(action: Action, offline: bool) -> Result<ExitCode> {
         Action::New {
             name,
             namespace: None,
-            template: None,
+            template,
             kind: None,
-            non_interactive,
-        } => templates::starter(&name, offline, non_interactive)?,
+            non_interactive: _,
+        } if matches!(
+            template,
+            None | Some(
+                Template::Minimal | Template::Webui | Template::Multiplayer | Template::Greybox
+            )
+        ) =>
+        {
+            templates::starter(&name, offline, template.unwrap_or(Template::Minimal))?
+        }
+        Action::New {
+            template: Some(Template::Minimal | Template::Multiplayer | Template::Greybox),
+            ..
+        } => anyhow::bail!("experience templates do not take a namespace"),
         Action::New {
             name,
             non_interactive: _,
@@ -164,4 +176,37 @@ pub fn run(action: Action, offline: bool) -> Result<ExitCode> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Build only explicitly bound local directories after checking the whole graph.
+pub fn build_experience(split: bool) -> Result<()> {
+    let _guard = crate::transaction::begin()?;
+    let selected = sdk::local_sdk()?;
+    let tools = check::Tools::discover();
+    let sources = crate::local::development::sources()?;
+    ensure!(
+        !sources.is_empty(),
+        "No local resources. Use forma add with a package directory"
+    );
+    crate::local::development::inspect(|p| {
+        if let Some(sdk) = &selected {
+            sdk.check_runtime(p)?;
+        }
+        tools.validate(p)?;
+        Ok(())
+    })?;
+    crate::local::development::inspect(|project| {
+        if sources.contains_key(&project.manifest().package.id) {
+            let root = std::path::Path::new(".");
+            if split {
+                for a in project.build_split(root)? {
+                    println!("{a}");
+                }
+            } else {
+                println!("{}", project.build(root)?);
+            }
+        }
+        Ok(())
+    })?;
+    Ok(())
 }

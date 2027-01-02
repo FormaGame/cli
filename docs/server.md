@@ -26,7 +26,7 @@ forma server start --profile my-server --timeout 120
 
 All server commands are local. Bare `install` and `update` verify the current selection and report a missing build when none is available. No release feed is configured. For a replacement, use the same three options with `update --check` to fully stage and verify without activation. Repeat with `update` to switch future launches. Running instances keep the prior build until a successful restart. To roll back, install the previous approved bundle again with its original pins. Gameplay updates use separate resource commands.
 
-The manifest pin covers the source revision, build ID, configuration, source engine identity, platform, architecture, requirements, entrypoint and complete file table. Server signing is independent of SDK distribution and content signing. SDK fixture and release keys are rejected. Require Framework 1.0.0, the exact 08BD fingerprint, control 1, the canonical OS family (Windows 11 workstation on Win64), native architecture and a self-contained build. No external dependency inventory is attested yet. The signed ZIP must use regular stored or deflated files with exact paths, lengths and hashes. Explicit directory entries, links, duplicates, case collisions and unknown files fail verification. Target recognition alone makes no platform support claim.
+The manifest pin covers the source revision, build ID, configuration, source engine identity, platform, architecture, requirements, entrypoint and complete file table. Server signing is independent of SDK distribution and content signing. SDK fixture and release keys are rejected. Require Framework 1.0.0, the exact 09D fingerprint, control 1, the canonical OS family (Windows 11 workstation on Win64), native architecture and a self-contained build. No external dependency inventory is attested yet. The signed ZIP must use regular stored or deflated files with exact paths, lengths and hashes. Explicit directory entries, links, duplicates, case collisions and unknown files fail verification. Target recognition alone makes no platform support claim.
 
 The default operator store is under the [Forma data directory](runtime-integration.md) in `framework-1/servers`. Set an absolute `FORMA_DATA_DIR` outside projects for an isolated store. Only the installation pointer changes atomically after complete verification. Interrupted staging directories under `installs/.incoming-*` are ignored. Retry with the same trusted bundle. Keep previous builds while any server may reference them. If a final directory has been modified, verify that no instance uses it and move it aside for investigation before reinstalling.
 
@@ -60,7 +60,7 @@ The Greybox default uses `experience = "none"`, no roots and no lock. Empty-byte
 
 - **Port busy** — stop the other listener or change the port and revalidate.
 - **Stale** — a recorded process exited. A new launch checks for a matching exited instance before cleaning up. For unknown or mismatched discovery, independently verify exit and move stale records aside. Never kill a process by PID alone.
-- **No discovery or readiness** — verify the 08BD build, operator permissions and socket path length. Use a short profile path on Unix. Check native logs locally. A bound port or a startup log line cannot establish readiness.
+- **No discovery or readiness** — verify the 09D build, operator permissions and socket path length. Use a short profile path on Unix. Check native logs locally. A bound port or a startup log line cannot establish readiness.
 - **Drain timed out** — inspect the still-running instance before intervention. No recorded PID is force-killed. A crash prevents automatic restart.
 - **Unauthorized or unsupported** — check the native build and operator grants. A reload that returns restart_required needs a drained restart.
 
@@ -109,7 +109,7 @@ Use an ordinary Windows 11 x64 account. Extract the kit to a short local path ou
 .\Test-Server.ps1 -ProfileOnly
 ```
 
-For native testing obtain the signed engineering triplet from the build owner. Verify the server key and manifest hash independently. The approved fingerprint is `988ffbcdd1e26da08e65daed478978c9e800847100c18da7ac03aed13e4504ac`. The signed manifest must declare engineering provenance with a null patch hash for clean source or the exact binary patch hash for modified source. Renaming an old archive cannot supply these attestations.
+For native testing obtain the signed engineering triplet from the build owner. Verify the server key and manifest hash independently. The approved fingerprint is `9e61eba9e25d79c743fd0e36f8ee3e64a504a254502be7f50c47404893e93bb5`. The signed manifest must declare engineering provenance with a null patch hash for clean source or the exact binary patch hash for modified source. Renaming an old archive cannot supply these attestations.
 
 ```powershell
 $source = Read-Host 'Directory with the signed server files'
@@ -149,3 +149,11 @@ Use the same isolated bundle and approval values as above, with no connected pla
 ```
 
 The suite checks all five missing resource actions. The optional reliability run samples follower CPU for 31 seconds on the first cycle, records responses during restart and exercises supervisor loss in a separate launch. It deliberately ends only its own test supervisor, confirms the same native instance survived and requests authenticated shutdown. Inspect `evidence.jsonl` for `follow-cpu`, `restart-queries` and `orphan-stop`. A sample with new bytes includes log delivery. Repeat on a quiet server to assess idle performance. The target is below 2% of one core.
+
+## 09D library handoff
+
+For admission, call `Manager::admission` with `admission.capabilities` first. Check the advertised methods and pass the returned instance to each subsequent call. Read the current generation from that instance before changing state. On replacement, conflict or a lost response, inspect again before deciding what to do. Never replay a mutation automatically. A base protocol 1 server remains usable for its existing methods.
+
+The `server::deployment` module consumes strict SDK documents. Keep the allowlist, owner table, operator approval, capacity and trust roots independent of the submitted plan. Verify publisher signatures for each role. Supply full reviewed objects to `Recipe::stage` and retain the returned temporary directory through verification. Greybox without packages returns no experience. Use `profile_digest` for a read-only check of an existing profile.
+
+`provision` takes a private root and an implementation of `Installer`. The backend must bind artifacts, reserve storage, snapshot, coordinate draining through the supervisor and check authenticated native health. Only the library commits inventory. Check the returned result status even on a successful Rust return. A pending journal blocks further writes. Compare the previous and proposed inventory with the files and running identity, complete recovery or restore the snapshot, then archive the journal after independent review. A failed rollback requires quarantine. Never remove the journal to force a retry. The CLI includes no hosted installer, identity service or production signer.

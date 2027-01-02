@@ -1,14 +1,8 @@
 # Forma CLI
 
-`forma` is the command-line tool for creating, managing and publishing Forma packages. Use it to build resources, group packages into bundles and manage an experience’s dependencies.
-
-## Set up a local server
-
-Run `forma server new my-server`, enter the new folder and run `forma server validate`. This creates a private Greybox profile with no gameplay packages. Starting it requires a separately approved protocol 1 server build. Use a signed 08BD engineering bundle. The older 08C and 08D packages are incompatible. See [server setup and troubleshooting](docs/server.md).
-
 ## Start a game
 
-With the Framework **1.0.0** CLI and a registered standalone game installed, run
+With the Framework **1.0.0** CLI and a compatible Forma game installed, run
 
 ```sh
 forma new my-game
@@ -16,11 +10,31 @@ cd my-game
 forma dev
 ```
 
-Approve the project in Forma and try `/hello`. Expect **Greeted** and the log **Welcome to Forma!**. Edit `packages/hello/client/main.lua` and save. The CLI manages the SDK, editor declarations, lock and installed resources. In-game errors are available through `/dev resources errors demo.hello`.
+Enable Developer Mode in the standalone game and approve the project when asked. On Windows, wait for the CLI to confirm that `demo.hello` is active. Enter `/hello` in Forma. Expect **Greeted** and the log **Welcome to Forma!**. Edit `packages/hello/client/main.lua` and save to try live reload.
 
-Using a portable engineering kit? Keep `sdk` beside the executable, add its folder to PATH, and [register the verified game build](docs/runtime-integration.md) once. Check the selection with `forma client info`. The current SDK requires a matching 08BD client receipt. macOS uses manual reload. Without a game, run `forma dev --watch-only` for disk updates.
+The CLI prepares the SDK, editor declarations, lockfile and installed resources. You don't need Unreal Editor, a separate Lua installation or symbolic links.
+
+For engineering tests, extract the complete kit and put its folder on PATH. The current SDK needs a matching 09D client build. If `forma client info` cannot discover it, [register the packaged game once](docs/runtime-integration.md). On macOS and Linux, reload manually. Without a game, use `forma dev --watch-only` for disk updates.
+
+### Choose a starter
+
+| Command | Creates |
+| --- | --- |
+| `forma new my-game` | Minimal SDK experience with the `/hello` command |
+| `forma new lobby --template webui` | Experience with a local HTML panel |
+| `forma new arena --template multiplayer` | Experience with the SDK Echo resource. Two-player testing requires a compatible server |
+| `forma new sandbox --template greybox` | Experience with the reference Greybox deployment recipe for review |
+| `forma new inventory --namespace example` | Standalone Lua resource named `example.inventory` |
+
+### Work in an experience
+
+Use `forma add ../inventory` or `forma remove example.inventory` to change dependencies. Run `forma install` after editing requirements, or `forma install --frozen` to enforce the lock. Run `forma check` before `forma build` to package local sources into `dist/`. Use `forma doctor --json` for diagnostics and `forma sdk info` for SDK details.
 
 See [SDK setup and recovery](docs/development.md) and [client integration](docs/runtime-integration.md).
+
+## Set up a local server
+
+Run `forma server new my-server`, enter the new folder and run `forma server validate`. This creates a private Greybox profile with no gameplay packages. Starting it requires a separately approved protocol 1 server build. Use a signed 09D engineering bundle. The older 08C and 08D packages are incompatible. See [server setup and troubleshooting](docs/server.md).
 
 ## Build a resource
 

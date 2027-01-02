@@ -472,7 +472,7 @@ fn trusted_client_registration_lifecycle_and_doctor_remediation() {
         serde_json::to_vec_pretty(&serde_json::json!({
             "schema": 1,
             "contract": "1.0.0",
-            "fingerprint": "988ffbcdd1e26da08e65daed478978c9e800847100c18da7ac03aed13e4504ac",
+            "fingerprint": "9e61eba9e25d79c743fd0e36f8ee3e64a504a254502be7f50c47404893e93bb5",
             "role": "standalone",
             "platform": platform,
             "build": build,
@@ -489,6 +489,26 @@ fn trusted_client_registration_lifecycle_and_doctor_remediation() {
     let dev_receipt = l.root().join("receipts/dev-client.json");
     fs::create_dir_all(dev_receipt.parent().unwrap()).unwrap();
     fs::write(&dev_receipt, &dev_receipt_bytes).unwrap();
+
+    // Installed engineering game, no previous CLI registrations.
+    let installer = l.root().join("data/framework-1/installer");
+    let packaged = installer.join("client").join(rel_dir);
+    fs::create_dir_all(&packaged).unwrap();
+    fs::copy(&dev_exe, packaged.join(dev_name)).unwrap();
+    fs::copy(&dev_receipt, installer.join("client.json")).unwrap();
+    let inventory = serde_json::json!({"schema":1,"generation":1,"profiles":{},"components":[{
+        "kind":"client","buildId":"installed.game","sha256":dev_hash,"manifestSha256":dev_receipt_sha,
+        "channel":"engineering","platform":match platform {"windows"=>"Win64","macos"=>"Mac",_=>"Linux"},
+        "architecture":if cfg!(target_arch="aarch64"){"arm64"}else{"x86_64"},
+        "framework":"1.0.0","fingerprint":"9e61eba9e25d79c743fd0e36f8ee3e64a504a254502be7f50c47404893e93bb5","management":1}]});
+    fs::write(installer.join("inventory.json"), inventory.to_string()).unwrap();
+    assert!(
+        l.run(".", &["client", "info"], true)
+            .contains("installed.game")
+    );
+    fs::write(installer.join("client.json"), "{}").unwrap();
+    l.run(".", &["client", "info"], false);
+    fs::remove_dir_all(installer).unwrap();
 
     // Wrong receipt SHA-256 must fail
     l.run(

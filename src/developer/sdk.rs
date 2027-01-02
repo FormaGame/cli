@@ -232,6 +232,12 @@ pub(super) fn current() -> Result<Option<Sdk>> {
         .map(|v| s.load(&v))
         .transpose()
 }
+fn asset_path() -> Result<PathBuf> {
+    Ok(env::current_exe()?
+        .parent()
+        .context("missing CLI parent")?
+        .join("sdk-assets/1.0.0"))
+}
 fn bundle_path() -> Result<PathBuf> {
     Ok(env::current_exe()?
         .parent()
@@ -252,10 +258,14 @@ pub(super) fn unselected() -> Result<(&'static str, &'static str)> {
 }
 fn availability() -> Result<(&'static str, &'static str)> {
     let path = bundle_path()?;
-    if store::safe(&path)? {
+    let assets = store::engineering_assets(&asset_path()?)?;
+    let tree = store::safe(&path)?;
+    if tree {
         Sdk::load(&path)
             .context("Bundled SDK unavailable. Restore the verified kit in a new directory")?;
         archive::verify_tree(&path)?;
+    }
+    if tree || assets.is_some() {
         Ok((
             "available",
             "Bundled SDK 1.0.0 available offline. Run forma new my-game or forma sdk install.",
@@ -290,11 +300,20 @@ fn ensure_install(
     }
     // Portable engineering kit: never use CWD or a project-supplied path.
     let bundled = bundle_path()?;
-    if store::safe(&bundled)? {
-        archive::verify_tree(&bundled)?;
-        register(s, bundled)
+    if store::safe(&bundled)? || store::safe(&asset_path()?)? || store::safe(&s.engineering()?)? {
+        eprintln!("Verifying and staging Forma SDK {VERSION} for offline use…");
+        let path = s.provision(&bundled, false)?;
+        register(s, path)
     } else {
         let cached = s.config.official.contains_key(VERSION);
+        eprintln!(
+            "Resolving signed SDK {VERSION} from {}…",
+            if cached || offline {
+                "verified cache"
+            } else {
+                "approved releases"
+            }
+        );
         s.install(
             &Github::default(),
             Selection {
@@ -303,7 +322,7 @@ fn ensure_install(
                 offline: offline || cached,
                 repair: false,
             },
-        )
+        ).context("No verified matching SDK available. Keep sdk/1.0.0 beside forma or run forma sdk install --path <reviewed-09D-SDK>. Public distribution requires an approved signed release")
     }
 }
 fn register(s: &mut Store, path: PathBuf) -> Result<String> {
@@ -324,13 +343,27 @@ fn register(s: &mut Store, path: PathBuf) -> Result<String> {
     s.save()?;
     Ok(v)
 }
+// Standalone packages also work without an SDK. Use the local kit if
+// available, without turning a package-only command into a network request.
+pub(super) fn local_sdk() -> Result<Option<Sdk>> {
+    if let Some(sdk) = current()? {
+        return Ok(Some(sdk));
+    }
+    if store::safe(&bundle_path()?)?
+        || store::safe(&asset_path()?)?
+        || store::safe(&location()?.join("engineering").join(manifest::ZIP_HASH))?
+    {
+        return required(true).map(Some);
+    }
+    Ok(None)
+}
 pub(super) fn required(offline: bool) -> Result<Sdk> {
     pin()?;
     let mut s = open()?;
     if !s.config.installations.contains_key(VERSION) {
         ensure_install(&mut s, offline, None)?;
     }
-    s.load(VERSION)
+    s.load(VERSION).context("SDK 1.0.0 is damaged or targets another contract. Preserve old work and use the matching 09D kit")
 }
 pub fn run(args: Args, offline: bool) -> Result<()> {
     let result = execute(args.action, offline, args.json);
@@ -433,6 +466,14 @@ fn execute(action: Action, offline: bool, json: bool) -> Result<()> {
                     },
                 )?;
             } else {
+                let managed = s
+                    .root
+                    .canonicalize()?
+                    .join("engineering")
+                    .join(manifest::ZIP_HASH);
+                if s.config.installations[&v] == managed && s.load(&v).is_err() {
+                    s.provision(&bundle_path()?, true)?;
+                }
                 s.refresh_editor()?;
             }
             show = Some(v);

@@ -13,6 +13,16 @@ if not result.success then error(result.message) end
 
 #[derive(clap::ValueEnum, Clone, Copy, PartialEq)]
 pub enum Template {
+    /// SDK hello experience with the /hello command
+    Minimal,
+    /// Hello experience plus the SDK two-player resource
+    Multiplayer,
+    /// Hello experience plus the SDK Greybox deployment recipe
+    Greybox,
+    /// Local WebUI example, optionally a standalone package with --namespace
+    #[value(alias = "web-ui")]
+    Webui,
+    #[value(alias = "lua", alias = "package")]
     Resource,
     Bundle,
     Command,
@@ -30,7 +40,7 @@ pub fn create(name: String, namespace: Option<String>, template: Template) -> Re
             "schema = 1\n\n[dependencies]\n\n[sources]\n",
         )?;
         fs::write(root.join(".gitignore"), "/.forma/\n/resources/\n")?;
-        if let Some(sdk) = sdk::current()? {
+        if let Some(sdk) = sdk::local_sdk()? {
             sdk::link(root, &sdk)?;
         }
         println!("Created experience {name}");
@@ -40,6 +50,21 @@ pub fn create(name: String, namespace: Option<String>, template: Template) -> Re
     crate::namespace(&owner)?;
     let id = format!("{owner}.{name}");
     crate::package_id(&id)?;
+    if template == Template::Webui {
+        let stage = tempfile::tempdir_in(".")?;
+        let panel = stage.path().join(&name);
+        webui(&panel, &id)?;
+        if let Some(sdk) = sdk::local_sdk()? {
+            sdk::link(&panel, &sdk)?;
+        }
+        ensure!(
+            !root.try_exists()? && !root.is_symlink(),
+            "project already exists"
+        );
+        fs::rename(panel, root)?;
+        println!("Created {id}");
+        return Ok(());
+    }
     let bundle = template == Template::Bundle;
     let kind = if bundle { "bundle" } else { "resource" };
     fs::create_dir(root)?;
@@ -79,7 +104,7 @@ assert(Forma.Resources.OnStop(function() Forma.Log.Info("Stopped") end).success)
             root.join(".luarc.json"),
             "{\n  \"runtime.version\": \"Lua 5.4\",\n  \"workspace.library\": [\".forma/forma.lua\"]\n}\n",
         )?;
-        match sdk::current().and_then(|s| sdk::link(root, &s.context("no SDK selected")?)) {
+        match sdk::local_sdk().and_then(|s| sdk::link(root, &s.context("no SDK selected")?)) {
             Ok(()) => (),
             Err(e) => eprintln!("LuaLS: {e}. Run forma sdk install"),
         }
@@ -91,7 +116,7 @@ assert(Forma.Resources.OnStop(function() Forma.Log.Info("Stopped") end).success)
     Ok(())
 }
 
-pub fn starter(name: &str, offline: bool, _non_interactive: bool) -> Result<()> {
+pub fn starter(name: &str, offline: bool, template: Template) -> Result<()> {
     crate::namespace(name)?;
     let dest = Path::new(name);
     ensure!(
@@ -126,9 +151,66 @@ pub fn starter(name: &str, offline: bool, _non_interactive: bool) -> Result<()> 
         );
         fs::write(root.join(n), bytes)?;
     }
+    let mut manifest =
+        fs::read_to_string(root.join("experience.toml"))?.parse::<toml_edit::DocumentMut>()?;
+    let mut bind = |id: &str, path: &str| {
+        manifest["dependencies"][id] = toml_edit::value("=1.0.0");
+        manifest["sources"][id] = toml_edit::value(path);
+    };
+    match template {
+        Template::Greybox => {
+            let recipe = sdk::archive::file(&sdk.root, "fixtures/server/deployment/greybox.json")?;
+            ensure!(
+                crate::cache::digest(&recipe)
+                    == "86193932634afe89b4ab9123c0503f88530e91aa8fa8308c399fed6955ca1627",
+                "Unreviewed Greybox recipe"
+            );
+            fs::write(root.join("greybox.json"), recipe)?;
+        }
+        Template::Multiplayer => {
+            let echo = root.join("packages/echo");
+            for (name, pin) in [
+                (
+                    "client/main.lua",
+                    "294cda2a1b7fdb9a7026c43d599ba914288b68f74748624292e7c4be89a48236",
+                ),
+                (
+                    "package.toml",
+                    "11cefebe008367b2720afafadd021235fc81dd60658bd594eb7a4bb8c39aba5f",
+                ),
+                (
+                    "server/main.lua",
+                    "ce0e7b0c1527c48e6776664c8511e1cac87d0c6f16c96785e477a7b2c1f8bb96",
+                ),
+                (
+                    "shared/topic.lua",
+                    "4873afb5e4444ca8fe7dafbbbc0ed8c9baead75207439f8530aacee7feabff62",
+                ),
+            ] {
+                let bytes = sdk::archive::file(
+                    &sdk.root,
+                    &format!("fixtures/server/two-player/experience/packages/echo/{name}"),
+                )?;
+                ensure!(
+                    crate::cache::digest(&bytes) == pin,
+                    "Unreviewed SDK echo resource"
+                );
+                let path = echo.join(name);
+                fs::create_dir_all(path.parent().unwrap())?;
+                fs::write(path, bytes)?;
+            }
+            bind("demo.echo", "packages/echo");
+        }
+        Template::Webui => {
+            webui(&root.join("packages/panel"), "demo.panel")?;
+            bind("demo.panel", "packages/panel");
+        }
+        _ => {}
+    }
+    fs::write(root.join("experience.toml"), manifest.to_string())?;
     fs::write(
         root.join(".gitignore"),
-        "/.forma/\n/resources/\n/packages/*/dist/\n",
+        "/.forma/\n/resources/\n/dist/\n/packages/*/dist/\n",
     )?;
     fs::write(
         root.join("README.md"),
@@ -160,5 +242,45 @@ pub fn starter(name: &str, offline: bool, _non_interactive: bool) -> Result<()> 
     println!(
         "Created {name} with demo.hello, managed dependencies and LuaLS settings.\n\n  cd {name}\n  forma dev\n\nIn Forma, enter /hello"
     );
+    Ok(())
+}
+
+fn webui(root: &Path, id: &str) -> Result<()> {
+    fs::create_dir(root)?;
+    fs::create_dir(root.join("client"))?;
+    fs::create_dir(root.join("ui"))?;
+    fs::write(
+        root.join("package.toml"),
+        format!(
+            r#"schema = 1
+[package]
+id = "{id}"
+name = "Welcome panel"
+version = "1.0.0"
+type = "resource"
+runtime = "^1.0.0"
+capabilities = ["webui.create", "resources"]
+[scripts]
+client = ["client/main.lua"]
+[files]
+include = ["client/**", "ui/**"]
+"#
+        ),
+    )?;
+    fs::write(
+        root.join("client/main.lua"),
+        r#"local created = Forma.WebUI.Create("ui/index.html")
+assert(created.success, created.message)
+local panel = created.data
+assert(Forma.Resources.OnStop(function()
+    Forma.WebUI.Destroy(panel)
+end).success)
+assert(Forma.WebUI.Open(panel, true).success)
+"#,
+    )?;
+    fs::write(
+        root.join("ui/index.html"),
+        "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>Forma</title><main>Welcome to Forma!</main></html>\n",
+    )?;
     Ok(())
 }

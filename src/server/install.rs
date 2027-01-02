@@ -30,7 +30,7 @@ impl Source {
             "missing engineering directory"
         );
         let raw=data(&self.directory.join("artifact.json"),4<<20)
-        .context("supply 08BD artifact.json, artifact.sig and server.zip. Legacy 08C builds require repackaging")?;
+        .context("supply 09D artifact.json, artifact.sig and server.zip. Legacy 08C builds require repackaging")?;
         ensure!(
             digest(&raw) == self.digest,
             "artifact.json differs from approved manifest SHA-256"
@@ -65,7 +65,7 @@ impl Source {
 fn compatible(d: &Value) -> Result<()> {
     ensure!(
         d["fingerprint"] == FINGERPRINT,
-        "incompatible SDK. Rebuild server against 08BD {FINGERPRINT}"
+        "incompatible SDK. Rebuild server against 09D {FINGERPRINT}"
     );
     provenance(d)?;
     let target = match std::env::consts::OS {
@@ -489,7 +489,7 @@ impl Manager {
     }
     pub fn install(&self, source: Option<&Source>, check: bool) -> Result<Installation> {
         let Some(src) = source else {
-            return self.active()?.context("no approved public 08BD server available. Use --artifact DIR --public-key BASE64 --manifest-sha256 SHA from an independent engineering handoff");
+            return self.active()?.context("no approved public 09D server available. Use --artifact DIR --public-key BASE64 --manifest-sha256 SHA from an independent engineering handoff");
         };
         let _lock = guard(&self.root.join("install.guard"))?;
         ensure!(

@@ -19,9 +19,10 @@ pub(crate) const PUBLIC: &str = "pTspD6+ANfMi4ZS5Y9Q/xZe79dk1/eL+k2gyeeEHkmY=";
 const REVOKED: &[&str] = &[];
 
 pub const VERSION: &str = "1.0.0";
-pub const COMMIT: &str = "bb8ca98a30bea2b4b241f271c77630236acbd1c6";
-pub const ZIP_HASH: &str = "3123477f295b23cbc846c14fe91eca11658059a3deb13364f24e79fd2a50e2f5";
-pub const FINGERPRINT: &str = "988ffbcdd1e26da08e65daed478978c9e800847100c18da7ac03aed13e4504ac";
+pub const COMMIT: &str = "428e49afaa91c4aca8e7aeafe2b2f513f767ea7c";
+pub const ARCHIVE_SIZE: u64 = 6_950_048;
+pub const ZIP_HASH: &str = "982e3f8252a3f80051a78258d583f4d6f3e35e041b85e1fd6b33f113685c3842";
+pub const FINGERPRINT: &str = "9e61eba9e25d79c743fd0e36f8ee3e64a504a254502be7f50c47404893e93bb5";
 pub fn release(s: &str) -> Result<Version> {
     ensure!(
         s == VERSION,
@@ -221,8 +222,8 @@ impl Manifest {
         ensure!(
             self.archive.filename == "forma-sdk-1.0.0.zip"
                 && self.archive.sha256 == ZIP_HASH
-                && (1..=MAX).contains(&self.archive.size),
-            "SDK archive differs from 01 receipt"
+                && self.archive.size == ARCHIVE_SIZE,
+            "SDK archive differs from 09D receipt"
         );
         Ok(())
     }

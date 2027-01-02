@@ -257,6 +257,25 @@ pub fn report(json: bool, doctor: bool) -> Result<ExitCode> {
             sdk::manifest::FINGERPRINT
         ),
     );
+    if doctor {
+        match crate::server::storage(Path::new(".")) {
+            Ok(n) => add(
+                "storage",
+                if n < sdk::manifest::ARCHIVE_SIZE * 2 {
+                    "warning"
+                } else {
+                    "pass"
+                },
+                format!("{n} bytes available on the project volume"),
+            ),
+            Err(_) => add(
+                "storage",
+                "warning",
+                "Cannot measure free space on the project volume".into(),
+            ),
+        }
+        add("development","info","Standalone only. Enable Developer Mode, authorize the exact project and disconnect remote sessions. If the game opens without the project, check client info, IPC support and the registered build fingerprint.".into());
+    }
     let client_diag = client::diagnosis(json);
     match client_diag.summary {
         Ok(note) => add("client", "pass", note),

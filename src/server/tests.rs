@@ -35,6 +35,16 @@ fn conformance() -> Result<()> {
         assert!(schema::check(rule, &bad[name], name).is_err(), "{name}");
     }
     for file in [
+        "schemas/server/inventory.schema.json",
+        "schemas/server/localDevelopment.schema.json",
+        "schemas/server/moderation.schema.json",
+        "schemas/server/plan.schema.json",
+        "schemas/server/progress.schema.json",
+        "schemas/server/providers.schema.json",
+        "schemas/server/publisher.schema.json",
+        "schemas/server/recipe.schema.json",
+        "schemas/server/result.schema.json",
+        "schemas/server/settings.schema.json",
         "schemas/server/content.schema.json",
         "schemas/security.schema.json",
         "fixtures/server/greybox/server.toml",
@@ -178,6 +188,39 @@ fn reject_malformed_or_unnegotiated_replies() {
     let hello = json!({"kind":"result","method":"hello","id":1,"v":1,"instance":id,"body":{"selected":1,"methods":["readiness"]}});
     let ready = json!({"kind":"result","method":"readiness","id":2,"v":1,"instance":id,"body":{"state":"ready","ready":true}});
     let frames = |a, b| [encode(a), encode(b)].concat();
+    if let Some(root) = std::env::var_os("FORMA_SDK_EXTRACTED") {
+        let doc = deployment::document(
+            &fs::read(Path::new(&root).join("fixtures/server/admission.json")).unwrap(),
+        )
+        .unwrap();
+        let cases = doc["independent"].as_array().unwrap();
+        assert_eq!(cases.len(), 16);
+        for pair in cases {
+            // Each exchange here opens a fresh connection with hello=1, request=2.
+            let mut pair = pair.clone();
+            assert_eq!(pair["response"]["id"], pair["request"]["id"]);
+            pair["response"]["id"] = json!(2);
+            let req = &pair["request"];
+            let check = |caps: Value, reply: Value| {
+                control::exchange(
+                    Box::new(Wire(Cursor::new(frames(caps, reply)))),
+                    id.clone(),
+                    Operation::Admission {
+                        method: req["method"].as_str().unwrap().into(),
+                        body: req["body"].clone(),
+                    },
+                    Instant::now() + Duration::from_secs(2),
+                )
+            };
+            let caps = &doc["hello"]["response"];
+            check(caps.clone(), pair["response"].clone())
+                .unwrap_or_else(|e| panic!("{}: {e:#}", req["method"]));
+            assert!(check(hello.clone(), pair["response"].clone()).is_err());
+            let mut invalid = pair["response"].clone();
+            invalid["body"]["generation"] = json!(-1);
+            assert!(check(caps.clone(), invalid).is_err());
+        }
+    }
     assert!(call(frames(hello.clone(), ready.clone())).is_ok());
     for (field, v) in [
         ("instance", json!("b".repeat(32))),

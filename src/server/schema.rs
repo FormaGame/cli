@@ -1,4 +1,4 @@
-//! Closed JSON Schema vocabulary emitted by 08BD server_schema.py and policy.py.
+//! Closed JSON Schema vocabulary emitted by 09D server_schema.py and policy.py.
 //! Schemas are compiled into the CLI, never loaded from a server or package.
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
@@ -99,6 +99,15 @@ pub fn check(rule: &Value, v: &Value, path: &str) -> Result<()> {
             "minimum",
             "maximum",
         )?,
+        Some("number") => {
+            let x = v.as_f64().context("expected number")?;
+            ensure!(
+                x.is_finite()
+                    && x >= rule["minimum"].as_f64().unwrap_or(f64::MIN)
+                    && x <= rule["maximum"].as_f64().unwrap_or(f64::MAX),
+                "number out of bounds"
+            );
+        }
         Some("boolean") => ensure!(v.is_boolean(), "{path}: expected boolean"),
         Some("string") | None if rule.get("pattern").is_some() || rule["type"] == "string" => {
             let value = v
@@ -129,3 +138,13 @@ pub fn slug(name: &str) -> Result<()> {
     ensure!(!crate::reserved_file(name), "profile: reserved device name");
     Ok(())
 }
+schema!(INVENTORY, "inventory");
+schema!(LOCALDEVELOPMENT, "localDevelopment");
+schema!(MODERATION, "moderation");
+schema!(PLAN, "plan");
+schema!(PROGRESS, "progress");
+schema!(PROVIDERS, "providers");
+schema!(PUBLISHER, "publisher");
+schema!(RECIPE, "recipe");
+schema!(RESULT, "result");
+schema!(SETTINGS, "settings");

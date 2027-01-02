@@ -594,6 +594,7 @@ impl Peer {
             );
             self.wait("session.ready", &["session.ready"], 5)?;
         }
+        println!("Runtime connected. Checking loaded experience against forma.lock…");
         self.active = true;
         if self.version == 1 || self.extra {
             self.send(
@@ -609,7 +610,8 @@ impl Peer {
             ensure!(self.subscribed, "runtime declined diagnostics");
         }
         for id in &ids {
-            self.inspect(id)?;
+            let generation = self.inspect(id)?;
+            println!("Active resource {id} · generation {generation}");
         }
         if self.extra || self.version == 1 {
             ensure!(self.compatible, "missing runtime compatibility event");

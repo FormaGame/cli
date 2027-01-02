@@ -24,7 +24,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: FormaGame/sdk
-          ref: bb8ca98a30bea2b4b241f271c77630236acbd1c6
+          ref: 428e49afaa91c4aca8e7aeafe2b2f513f767ea7c
           path: .sdk-producer
           persist-credentials: false
       - name: Generate SDK distribution fixtures
@@ -35,12 +35,12 @@ jobs:
           run = lambda *args: subprocess.run([sys.executable, "scripts/package.py", *args], check=True)
           run("--check")
           assets = pathlib.Path("dist/framework/1.0.0")
-          pins = {'manifest.sig': 'dcb3436a87bf377b40232e7822116ba84c8d9fe8eb6a36cb6b6b9e83d772f0cf', 'forma-sdk-1.0.0.zip': '3123477f295b23cbc846c14fe91eca11658059a3deb13364f24e79fd2a50e2f5', 'checksums.sha256': 'c5d5764a5161a80d396f32465efbfae1a3a9d900185fe800c077cea50eea26fa', 'manifest.json': '4ee9459f85bb3c6276a5ef54afe077ab9f3f79aa84bdd984a07139cd410a78f7'}
+          pins = {'manifest.sig': '34b6cbd339245a4fdd9a7ec2465b84ed77b4e64a802a373b8940a452e7880295', 'forma-sdk-1.0.0.zip': '982e3f8252a3f80051a78258d583f4d6f3e35e041b85e1fd6b33f113685c3842', 'checksums.sha256': 'e2fc781e40d97c9e6c20a6a17d33d90305fe24c5bada9cd5dd95bfc6b3e6e144', 'manifest.json': '767a4fc9eafe36cdb6a8d0c9bae21462e717f6ede7403b4df0af92e98ce405c3'}
           if {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in assets.iterdir()} != pins:
-              sys.exit("SDK differs from reviewed 08BD receipt")
+              sys.exit("SDK differs from reviewed 09D receipt")
           lock = subprocess.check_output([sys.executable, "scripts/server.py", "lock", str(assets)])
-          if hashlib.sha256(lock).hexdigest() != "de8a836dbcfd6b5fdd1fa9f476a2a19c14dfbe269e7cf1df202c16413d460972":
-              sys.exit("SDK file table or descriptor inputs differ from the 08BD lock")
+          if hashlib.sha256(lock).hexdigest() != "f93ef47ded18ef763561d388d2697786b67ff11de9c7893901afe2e134b18a53":
+              sys.exit("SDK file table or descriptor inputs differ from the 09D lock")
           run("--verify", str(assets), "--fixture", "--public-key", pathlib.Path("distribution/fixtures/public.key").read_text().strip(), "--extract", "dist/extracted")
           registry = json.loads(pathlib.Path("dist/extracted/descriptors/registry.json").read_bytes())
           providers = {}
@@ -169,6 +169,7 @@ jobs:
           shutil.copy2("target/release/forma.exe", kit / "forma.exe")
           shutil.copy2("scripts/Test-Server.ps1", kit)
           shutil.copy2("docs/server.md", kit)
+          shutil.copy2("docs/runtime-integration.md", kit)
           shutil.copytree(".sdk-producer/dist/extracted", kit / "sdk/1.0.0")
           shutil.copytree(".sdk-producer/dist/framework/1.0.0", kit / "sdk-assets/1.0.0")
 
@@ -177,8 +178,8 @@ jobs:
               for p in (kit / "sdk/1.0.0").rglob("*")
               if p.is_file()
           )
-          if len(extracted_files) != 81:
-              raise SystemExit(f"Expected 81 extracted SDK files, got {len(extracted_files)}")
+          if len(extracted_files) != 118:
+              raise SystemExit(f"Expected 118 extracted SDK files, got {len(extracted_files)}")
 
           instructions = """Forma Framework 1.0.0 - Internal Windows Engineering Kit
           ======================================================
@@ -188,7 +189,7 @@ jobs:
           Contents
           --------
           - forma.exe            Forma CLI 1.0.0 (Windows x64)
-          - sdk/1.0.0/           81 verified Forma SDK 1.0.0 files (auto-discovered beside forma.exe)
+          - sdk/1.0.0/           118 verified Forma SDK 1.0.0 files (auto-discovered beside forma.exe)
           - sdk-assets/1.0.0/    Pinned SDK 1.0.0 distribution assets and fixture signature
           - Test-Server.ps1      Private server smoke test (requires a separate approved build)
           - server.md            Profile, artifact and protocol instructions
@@ -218,7 +219,7 @@ jobs:
 
           3. Register a Packaged Forma Client
           -----------------------------------
-          Use a compatible 08BD build with an independently verified receipt:
+          Use a compatible 09D build with an independently verified receipt:
             # Compare against the independent build handoff before trusting this receipt.
             $sha = (Get-FileHash -Algorithm SHA256 "C:\\Path\\To\\receipt.json").Hash.ToLowerInvariant()
             forma client register "C:\\Path\\To\\Packaged\\Windows" --receipt "C:\\Path\\To\\receipt.json" --receipt-sha256 $sha
@@ -270,10 +271,10 @@ jobs:
               },
               "sdk": {
                   "repository": "FormaGame/sdk",
-                  "distribution_commit": "bb8ca98a30bea2b4b241f271c77630236acbd1c6",
-                  "tooling_commit": "bb8ca98a30bea2b4b241f271c77630236acbd1c6",
+                  "distribution_commit": "428e49afaa91c4aca8e7aeafe2b2f513f767ea7c",
+                  "tooling_commit": "428e49afaa91c4aca8e7aeafe2b2f513f767ea7c",
                   "version": "1.0.0",
-                  "fingerprint": "988ffbcdd1e26da08e65daed478978c9e800847100c18da7ac03aed13e4504ac",
+                  "fingerprint": "9e61eba9e25d79c743fd0e36f8ee3e64a504a254502be7f50c47404893e93bb5",
                   "extracted_file_count": len(extracted_files),
                   "assets": asset_hashes,
               },
@@ -334,6 +335,8 @@ jobs:
               info = subprocess.check_output([forma_exe, "sdk", "info", "--json"], cwd=work, env=env, text=True)
               assert json.loads(info)["state"] == "available"
               subprocess.run([forma_exe, "new", "my-game", "--offline"], cwd=work, env=env, check=True)
+              for args in (["install", "--frozen"], ["build"], ["dev", "--once", "--offline"]):
+                  subprocess.run([forma_exe, *args], cwd=work / "my-game", env=env, check=True)
               doc_raw = subprocess.check_output([forma_exe, "doctor", "--json"], cwd=work / "my-game", env=env, text=True)
               doc = json.loads(doc_raw)
               assert doc["ok"] is True, doc

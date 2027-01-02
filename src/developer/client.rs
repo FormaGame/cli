@@ -782,7 +782,7 @@ fn verify_provenance(
     }
 
     anyhow::bail!(
-        "No pinned 08BD-compatible client. Supply an independently verified engineering receipt with --receipt <file> --receipt-sha256 <sha256>"
+        "No pinned 09D-compatible client. Supply an independently verified engineering receipt with --receipt <file> --receipt-sha256 <sha256>"
     )
 }
 fn lock_inventory(root: &Path) -> Result<File> {
@@ -813,6 +813,68 @@ fn load_inventory(path: &Path) -> Result<Inventory> {
         inv.schema == 1,
         "incompatible client inventory schema in clients.json"
     );
+    Ok(inv)
+}
+
+// Operator registrations have priority. The installer owns this fixed
+// per-user location. No executable paths are taken from inventory JSON.
+fn discovered(path: &Path) -> Result<Inventory> {
+    let mut inv = load_inventory(path)?;
+    if !inv.clients.is_empty() || inv.default.is_some() {
+        return Ok(inv);
+    }
+    let dir = path
+        .parent()
+        .context("missing data root")?
+        .join("installer");
+    let file = dir.join("inventory.json");
+    if !sdk::store::safe(&dir)? || !sdk::store::safe(&file)? {
+        return Ok(inv);
+    }
+    reject_project_tree(&dir, "installer metadata")?;
+    let doc =
+        crate::server::deployment::document(&crate::signing::read(&file, MAX_INVENTORY_BYTES)?)?;
+    crate::server::deployment::inventory(&doc)?;
+    let Some(c) = doc["components"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["kind"] == "client")
+    else {
+        return Ok(inv);
+    };
+    let platform = current_platform();
+    let target = match platform {
+        "windows" => "Win64",
+        "macos" => "Mac",
+        _ => "Linux",
+    };
+    let arch = match env::consts::ARCH {
+        "aarch64" => "arm64",
+        other => other,
+    };
+    ensure!(
+        c["platform"] == target && c["architecture"] == arch && c["channel"] == "engineering",
+        "unsupported installer client target or channel"
+    );
+    let root = check_safe_chain(&dir, &["client"])?;
+    let layout = resolve_packaged_layout_for(&root, platform)?;
+    reject_project_tree(&layout.executable, "client executable")?;
+    check_native_binary(&layout.executable, false)?;
+    let actual = digest(&mut open_image(&layout.executable)?)?;
+    ensure!(
+        c["sha256"] == actual,
+        "installer client checksum mismatch. Repair the game installation"
+    );
+    let mut entry = verify_provenance(
+        &layout,
+        &actual,
+        platform,
+        Some(&dir.join("client.json")),
+        c["manifestSha256"].as_str(),
+    )?;
+    entry.id = Some(c["buildId"].as_str().unwrap().to_owned());
+    inv.clients.push(entry);
     Ok(inv)
 }
 
@@ -1086,7 +1148,7 @@ fn selected_override(path: Option<PathBuf>) -> Result<Option<String>> {
 pub fn manual(path: Option<PathBuf>) -> Result<PathBuf> {
     if let Some(raw) = path {
         if let Some(s) = raw.to_str()
-            && let Ok(inv) = load_inventory(&sdk::location()?.join("clients.json"))
+            && let Ok(inv) = discovered(&sdk::location()?.join("clients.json"))
             && let Some(entry) = inv.clients.iter().find(|b| b.effective_id() == s)
         {
             let h = evaluate_entry(entry, true, None);
@@ -1115,7 +1177,7 @@ pub fn manual(path: Option<PathBuf>) -> Result<PathBuf> {
 
 pub fn resolve(path: Option<PathBuf>) -> Result<Client> {
     let selected = selected_override(path)?;
-    let inv = load_inventory(&sdk::location()?.join("clients.json"))?;
+    let inv = discovered(&sdk::location()?.join("clients.json"))?;
     let project = current_project_dir();
     resolve_from(&inv, selected.as_deref(), project.as_deref())
 }
@@ -1213,7 +1275,7 @@ pub fn diagnosis(json: bool) -> Diagnosis {
         )
     });
     let stale_warning = (|| -> Option<String> {
-        let inv = load_inventory(&sdk::location().ok()?.join("clients.json")).ok()?;
+        let inv = discovered(&sdk::location().ok()?.join("clients.json")).ok()?;
         if inv.clients.len() <= 1 {
             return None;
         }
@@ -1390,7 +1452,7 @@ fn execute(action: Action, json_out: bool, emitted_json: &mut bool) -> Result<()
             Ok(())
         }
         Action::List => {
-            let inv = load_inventory(&path)?;
+            let inv = discovered(&path)?;
             let project = current_project_dir();
             let active_id = select_entry(&inv, selected_override(None)?.as_deref())
                 .ok()
@@ -1440,7 +1502,7 @@ fn execute(action: Action, json_out: bool, emitted_json: &mut bool) -> Result<()
             Ok(())
         }
         Action::Info { id } => {
-            let inv = load_inventory(&path)?;
+            let inv = discovered(&path)?;
             let project = current_project_dir();
             let selection = selected_override(None)?;
             let reason = if sdk::configured_client()?.is_some() {

@@ -105,6 +105,43 @@ impl Verified {
         })
     }
 }
+// Engineering kits are approved as four exact files, independently of
+// production release trust. Never accept another fixture-signed manifest.
+pub(super) fn engineering_assets(path: &Path) -> Result<Option<Files>> {
+    if !safe(path)? {
+        return Ok(None);
+    }
+    let mut assets = Files::new();
+    for (name, sha) in [
+        (
+            "manifest.sig",
+            "34b6cbd339245a4fdd9a7ec2465b84ed77b4e64a802a373b8940a452e7880295",
+        ),
+        (
+            "manifest.json",
+            "767a4fc9eafe36cdb6a8d0c9bae21462e717f6ede7403b4df0af92e98ce405c3",
+        ),
+        (
+            "checksums.sha256",
+            "e2fc781e40d97c9e6c20a6a17d33d90305fe24c5bada9cd5dd95bfc6b3e6e144",
+        ),
+        ("forma-sdk-1.0.0.zip", manifest::ZIP_HASH),
+    ] {
+        let file = path.join(name);
+        ensure!(safe(&file)?, "incomplete SDK kit: missing {name}");
+        let bytes = read(&file, manifest::ARCHIVE_SIZE)?;
+        ensure!(
+            digest(&bytes) == sha,
+            "invalid engineering SDK {name}. Restore the reviewed kit"
+        );
+        assets.insert(name.into(), bytes);
+    }
+    matches(path, &assets)?;
+    let m: manifest::Manifest =
+        serde_json::from_value(manifest::object(&assets["manifest.json"])?)?;
+    m.validate(super::VERSION)?;
+    Ok(Some(archive::unpack(&m, &assets[&m.archive.filename])?))
+}
 fn matches(dir: &Path, files: &Files) -> Result<()> {
     ensure!(safe(dir)? && dir.is_dir(), "missing SDK directory");
     let mut count = 0;
@@ -214,6 +251,66 @@ impl Store {
         safe(&p)?;
         Ok(p)
     }
+    pub(super) fn engineering(&self) -> Result<PathBuf> {
+        let base = self.root.join("engineering");
+        directory(&base)?;
+        let target = base.join(manifest::ZIP_HASH);
+        safe(&target)?;
+        Ok(target)
+    }
+
+    // sdk.guard covers staging and registration. Nothing references a partial
+    // tree, and a crash after rename leaves a reusable, independently pinned SDK.
+    pub(super) fn provision(&self, bundled: &Path, repair: bool) -> Result<PathBuf> {
+        let dest = self.engineering()?;
+        let parent = dest.parent().unwrap();
+        let damaged = safe(&dest)? && repair && archive::verify_tree(&dest).is_err();
+        if !damaged && safe(&dest)? {
+            archive::verify_tree(&dest).context("Damaged engineering SDK cache. Move the damaged digest directory aside and restore the verified kit")?;
+            return Ok(dest);
+        }
+        let files = engineering_assets(&super::asset_path()?)?;
+        if files.is_none() || safe(bundled)? {
+            archive::verify_tree(bundled)?;
+        }
+        let required = 2 * manifest::ARCHIVE_SIZE;
+        ensure!(
+            crate::server::storage(parent)? >= required,
+            "Not enough free space to stage SDK 1.0.0. Free at least {required} bytes"
+        );
+        let stage = tempfile::Builder::new()
+            .prefix(".provision-")
+            .tempdir_in(parent)?;
+        for name in archive::NAMES {
+            let path = stage.path().join(name);
+            fs::create_dir_all(path.parent().unwrap())?;
+            let mut file = File::create_new(path)?;
+            if let Some(files) = &files {
+                file.write_all(&files[name])?;
+            } else {
+                file.write_all(&archive::file(bundled, name)?)?;
+            }
+            file.sync_all()?;
+        }
+        Sdk::load(stage.path())?;
+        if damaged {
+            // Preserve damaged files intact. A crash in this window leaves
+            // only a missing (never partially verified) digest directory.
+            let backup = tempfile::Builder::new()
+                .prefix("damaged-")
+                .tempdir_in(parent)?
+                .keep();
+            fs::rename(&dest, backup.join("previous"))?;
+            eprintln!("Previous SDK preserved in {}", backup.display());
+        }
+        ensure!(
+            !safe(&dest)?,
+            "SDK destination appeared during provisioning"
+        );
+        fs::rename(stage.path(), &dest)?;
+        Ok(dest)
+    }
+
     fn cached(&self, v: &str) -> Result<Verified> {
         let receipt = self.config.official.get(v).context("SDK not cached")?;
         let dir = self.path("sdk-cache", v)?;
@@ -554,6 +651,12 @@ impl Store {
             self.load(v)?;
             return self.refresh_editor();
         }
+        let required =
+            (u64::from(cache) + u64::from(install)) * (manifest::ARCHIVE_SIZE + (1 << 20));
+        ensure!(
+            crate::server::storage(&self.root)? >= required,
+            "Insufficient free storage for atomic SDK installation ({required} bytes needed)"
+        );
         self.transaction(v, cache, install, false, |s, j| {
             if cache {
                 s.swap(j, "sdk-cache", Some(&data.assets), &m.contract_version)?;

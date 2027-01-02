@@ -176,6 +176,13 @@ fn main() -> Result<std::process::ExitCode> {
             println!("Valid {}", Project::load(&path)?.manifest().package.id)
         }
         Command::Build { path, split } => {
+            if !path.join("package.toml").exists()
+                && (path.join("experience.toml").exists() || path.join("forma.toml").exists())
+            {
+                std::env::set_current_dir(&path)?;
+                developer::build_experience(split)?;
+                return Ok(std::process::ExitCode::SUCCESS);
+            }
             let project = Project::load(&path)?;
             if split {
                 for result in project.build_split(&path)? {

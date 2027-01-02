@@ -1,10 +1,12 @@
 # Developing with Forma Framework 1.0.0
 
-Follow [Start a game](../README.md#start-a-game) with a fresh copy of the engineering kit. Use a new absolute `FORMA_DATA_DIR` to isolate a test profile. Keep the kit in place for as long as its local SDK is registered.
+Follow [Start a game](../README.md#start-a-game) with a fresh copy of the engineering kit. Use a new absolute `FORMA_DATA_DIR` to isolate a test profile. Keep the original kit for offline repair.
 
 ## SDK resolution
 
-`forma new my-game` and live `forma dev` resolve the installed SDK, then the portable `sdk/1.0.0` folder beside the CLI, then verified cache or signed GitHub assets. Use `--offline` to prohibit downloads. The engineering kit contains the 81 reviewed files from FormaGame/sdk commit `bb8ca98a30bea2b4b241f271c77630236acbd1c6`. It registers as local. Public fixture signatures cannot authorize a production install.
+The starter and live development commands use the project pin and the installed SDK first. A portable kit supplies `sdk/1.0.0` or the four distribution files in `sdk-assets/1.0.0` beside the CLI. Both are checked when present during initial provisioning. The CLI verifies the 118-file SDK from FormaGame/sdk commit `428e49afaa91c4aca8e7aeafe2b2f513f767ea7c`, stages a private copy under `framework-1/engineering` and activates it atomically. Subsequent offline use survives removal of the original kit. Engineering installs report local provenance. Public fixture signatures cannot authorize production downloads.
+
+If the kit is absent, automatic installation can use a previously verified distribution cache or a matching signed GitHub release. Use `--offline` to prohibit downloads. No public 09D distribution is assumed. Registry lookups and remote packages need their configured services unless already cached.
 
 | Command | Purpose |
 | --- | --- |
@@ -50,7 +52,7 @@ The test suite uses local mock services. Without the two fixture variables the a
 
 ## First run and recovery
 
-`forma sdk info` and `forma sdk list` work on a fresh profile. An available portable SDK is still unselected until installation or creation. Use `forma sdk info --json` to distinguish missing, available, installed and selected states. A damaged or incompatible installation reports an error. Restore a portable kit to a fresh folder or use `forma sdk repair --offline` for managed files with a verified cache.
+`forma sdk info` and `forma sdk list` work on a fresh profile. An available portable SDK is still unselected until installation or creation. Use `forma sdk info --json` to distinguish missing, available, installed and selected states. A damaged or incompatible installation reports an error. For a damaged engineering copy, restore the verified kit beside the CLI and run `forma sdk repair --offline`. The damaged tree is preserved under `engineering/damaged-*`. Explicit source checkouts remain operator-managed.
 
 | What changed | What to do |
 | --- | --- |

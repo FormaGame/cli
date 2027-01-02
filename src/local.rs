@@ -170,7 +170,7 @@ fn load(origin: &str) -> Result<Project> {
 fn candidate(origin: &str, source: &str) -> Result<Candidate> {
     from_project(&load(origin)?, origin, source)
 }
-fn from_project(project: &Project, origin: &str, source: &str) -> Result<Candidate> {
+pub(crate) fn from_project(project: &Project, origin: &str, source: &str) -> Result<Candidate> {
     ensure!(
         project.manifest().artifact_role.is_none(),
         "expected full package source"
