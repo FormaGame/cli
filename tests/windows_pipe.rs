@@ -1,3 +1,7 @@
+#[cfg(windows)]
+#[path = "support/provision.rs"]
+mod provision;
+
 #[cfg(not(windows))]
 fn main() {}
 
@@ -208,6 +212,9 @@ mod win {
             // This account must be unelevated for the production ACL checks.
             use forma::server::{Failure, Manager, Operation};
             use std::time::Duration;
+            log_line("Stage 2: Private deployment commit, rollback and quarantine");
+            super::provision::exercise(&sdk_path, dir.path())
+                .expect("private deployment transactions");
             let manager = Manager::at(dir.path().join("servers")).unwrap();
             let profile = manager.create(dir.path(), "waiter", 7777).unwrap();
             let blocker =

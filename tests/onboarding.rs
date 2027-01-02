@@ -219,3 +219,16 @@ fn portable_offline_onboarding() {
                 .is_ok_and(|bytes| bytes == b"broken"))
     );
 }
+
+#[cfg(unix)]
+#[path = "support/provision.rs"]
+mod provision;
+
+#[cfg(unix)]
+#[test]
+fn private_deployment_transactions() -> anyhow::Result<()> {
+    if let Some(sdk) = std::env::var_os("FORMA_SDK_EXTRACTED") {
+        provision::exercise(Path::new(&sdk), tempfile::tempdir()?.path())?;
+    }
+    Ok(())
+}
